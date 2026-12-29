@@ -10,7 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// RenderContainersView renders the Containers tab with proper column alignment and viewport scrolling.
+// RenderContainersView renders the Containers tab with display-width-accurate column alignment and viewport scrolling.
 func RenderContainersView(
 	containers []analyzer.ContainerMetrics,
 	selectedMap map[string]bool,
@@ -64,10 +64,16 @@ func RenderContainersView(
 
 	topBar := HeaderStyle.Width(panelWidth).Render(statsText + idleBadge + oomBadge)
 
-	// 2. Table Header
-	tblHeader := fmt.Sprintf("   %-4s %-22s %-11s %-7s %-24s %-18s %s",
-		"SEL", "КОНТЕЙНЕР", "СТАТУС", "CPU%", "RAM (ИСПОЛЬЗОВАНО/ЛИМИТ)", "NET I/O", "ИНДИКАТОРЫ",
-	)
+	// 2. Table Header (display-width padded so Cyrillic headers align with data rows)
+	tblHeader := "   " + strings.Join([]string{
+		cli.PadRight("SEL", 4),
+		cli.PadRight("КОНТЕЙНЕР", 22),
+		cli.PadRight("СТАТУС", 12),
+		cli.PadRight("CPU%", 7),
+		cli.PadRight("RAM (ИСПОЛЬЗОВАНО/ЛИМИТ)", 25),
+		cli.PadRight("NET I/O", 18),
+		"ИНДИКАТОРЫ",
+	}, " ")
 	tblHeaderStyled := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#A0A0B0")).
@@ -103,22 +109,21 @@ func RenderContainersView(
 			allLines = append(allLines, displayLine{text: projHeaderStyle.Render(projectTitle)})
 		}
 
-		// Checkbox
+		// Checkbox (display-width padded so [✓] and [ ] take identical terminal columns)
 		chk := "[ ]"
 		if selectedMap[c.ID] {
 			chk = "[✓]"
 		}
 
-		// Status styled AFTER padding so ANSI sequences never break column width
-		statusRaw := padRight(truncate("○ "+c.Status, 11), 11)
+		// Status styled and display-width padded
 		var statusStr string
 		switch c.Status {
 		case "running":
-			statusStr = statusRunningStyle.Render(padRight("● running", 11))
+			statusStr = cli.PadRight(statusRunningStyle.Render("● running"), 12)
 		case "paused":
-			statusStr = statusPausedStyle.Render(padRight("⏸ paused", 11))
+			statusStr = cli.PadRight(statusPausedStyle.Render("⏸ paused"), 12)
 		default:
-			statusStr = statusOtherStyle.Render(statusRaw)
+			statusStr = cli.PadRight(statusOtherStyle.Render(cli.Truncate("○ "+c.Status, 12)), 12)
 		}
 
 		// RAM display
@@ -147,15 +152,15 @@ func RenderContainersView(
 		flagsStr := strings.Join(flags, " ")
 
 		cpuStr := fmt.Sprintf("%5.1f%%", c.CPUPercent)
-		rowText := fmt.Sprintf(" %-4s %-22s %s %-7s %-24s %-18s %s",
-			chk,
-			padRight(truncate(c.Name, 21), 22),
+		rowText := " " + strings.Join([]string{
+			cli.PadRight(chk, 4),
+			cli.PadRight(cli.Truncate(c.Name, 22), 22),
 			statusStr,
-			cpuStr,
-			padRight(truncate(ramStr, 23), 24),
-			padRight(truncate(netStr, 17), 18),
+			cli.PadRight(cpuStr, 7),
+			cli.PadRight(cli.Truncate(ramStr, 25), 25),
+			cli.PadRight(cli.Truncate(netStr, 18), 18),
 			flagsStr,
-		)
+		}, " ")
 
 		if i == cursorIndex {
 			cursorLineIdx = len(allLines)
@@ -171,7 +176,6 @@ func RenderContainersView(
 	maxRows := max(6, height-11)
 	startLine := 0
 	if len(allLines) > maxRows {
-		// Center cursor comfortably in viewport
 		startLine = cursorLineIdx - maxRows/2
 		if startLine < 0 {
 			startLine = 0
@@ -197,26 +201,12 @@ func RenderContainersView(
 	return lipgloss.JoinVertical(lipgloss.Left, topBar, tblHeaderStyled, tableBody)
 }
 
-// truncate safely truncates a UTF-8 string by rune count, adding an ellipsis if truncated.
-func truncate(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) > maxRunes {
-		if maxRunes == 1 {
-			return "…"
-		}
-		return string(runes[:maxRunes-1]) + "…"
-	}
-	return s
+// truncate is kept as a package-level helper delegating to cli.Truncate.
+func truncate(s string, maxWidth int) string {
+	return cli.Truncate(s, maxWidth)
 }
 
-// padRight pads a UTF-8 string with trailing spaces to reach the target rune width.
+// padRight is kept as a package-level helper delegating to cli.PadRight.
 func padRight(s string, width int) string {
-	n := len([]rune(s))
-	if n >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-n)
+	return cli.PadRight(s, width)
 }

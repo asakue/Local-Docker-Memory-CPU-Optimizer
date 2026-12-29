@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strings"
@@ -106,10 +108,18 @@ func run() int {
 		visitedFlags[f.Name] = true
 	})
 
-	if visitedFlags["idle-hours"] && *idleHours > 0 {
+	if visitedFlags["idle-hours"] {
+		if *idleHours <= 0 {
+			fmt.Fprintf(os.Stderr, "❌ Некорректное значение --idle-hours=%.2f: должно быть > 0\n", *idleHours)
+			return 2
+		}
 		appCfg.IdleHours = *idleHours
 	}
-	if visitedFlags["idle-cpu"] && *idleCPU >= 0 {
+	if visitedFlags["idle-cpu"] {
+		if *idleCPU < 0 {
+			fmt.Fprintf(os.Stderr, "❌ Некорректное значение --idle-cpu=%.2f: должно быть >= 0\n", *idleCPU)
+			return 2
+		}
 		appCfg.IdleCPU = *idleCPU
 	}
 
@@ -150,7 +160,8 @@ func run() int {
 		reader := bufio.NewReader(os.Stdin)
 		line, readErr := reader.ReadString('\n')
 		response := strings.ToLower(strings.TrimSpace(line))
-		if readErr == nil && (response == "" || response == "y" || response == "yes" || response == "д" || response == "да") {
+		if (readErr == nil || (errors.Is(readErr, io.EOF) && len(line) > 0)) &&
+			(response == "" || response == "y" || response == "yes" || response == "д" || response == "да") {
 			return runDemoMode(idleCfg, oomCfg, false, false)
 		}
 		pauseIfWindowsInteractive()

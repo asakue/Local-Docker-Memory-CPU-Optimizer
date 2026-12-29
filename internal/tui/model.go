@@ -29,6 +29,7 @@ const (
 type tickMsg time.Time
 
 type dataLoadedMsg struct {
+	seq          uint64
 	containers   []analyzer.ContainerMetrics
 	disk         analyzer.DiskAuditSummary
 	diskIncluded bool
@@ -81,6 +82,7 @@ type Model struct {
 	processingTitle    string
 	processingMsg      string
 	isLoadingData      bool
+	loadSeq            uint64
 	lastDiskAudit      time.Time
 }
 
@@ -102,6 +104,8 @@ func NewModel(dockerSvc *docker.DockerService, idleCfg analyzer.IdleConfig, oomC
 		height:             30,
 		isDemo:             isDemo,
 		spinner:            sp,
+		isLoadingData:      true,
+		loadSeq:            1,
 	}
 }
 
@@ -117,6 +121,7 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
+	seq := m.loadSeq
 	isDemo := m.isDemo
 	svc := m.dockerSvc
 	idleCfg := m.idleCfg
@@ -135,6 +140,7 @@ func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
 		if isDemo || svc == nil {
 			containers, disk := docker.GenerateMockData(idleCfg, oomCfg, hostTotal)
 			return dataLoadedMsg{
+				seq:          seq,
 				containers:   containers,
 				disk:         disk,
 				diskIncluded: true,
@@ -152,7 +158,7 @@ func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
 
 		containers, err := svc.ListContainers(ctx)
 		if err != nil {
-			return dataLoadedMsg{err: err}
+			return dataLoadedMsg{seq: seq, err: err}
 		}
 
 		containers = svc.EnrichContainerMetrics(ctx, containers, hostTotal)
@@ -164,6 +170,7 @@ func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
 
 		if !includeDisk {
 			return dataLoadedMsg{
+				seq:          seq,
 				containers:   containers,
 				diskIncluded: false,
 				hostTotal:    hostTotal,
@@ -174,6 +181,7 @@ func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
 		disk, err := svc.AuditDiskSpace(ctx)
 		if err != nil {
 			return dataLoadedMsg{
+				seq:          seq,
 				containers:   containers,
 				diskIncluded: false,
 				hostTotal:    hostTotal,
@@ -183,6 +191,7 @@ func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
 		}
 
 		return dataLoadedMsg{
+			seq:          seq,
 			containers:   containers,
 			disk:         disk,
 			diskIncluded: true,
@@ -255,6 +264,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tickCmd()
 			}
 			m.isLoadingData = true
+			m.loadSeq++
 			needDisk := m.lastDiskAudit.IsZero() || (m.currentTab == TabDisk && time.Since(m.lastDiskAudit) >= diskRefreshInterval)
 			return m, tea.Batch(m.loadDataCmd(needDisk), tickCmd())
 		}
@@ -280,6 +290,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case dataLoadedMsg:
+		// Ignore stale responses superseded by a newer refresh
+		if msg.seq != 0 && msg.seq < m.loadSeq {
+			return m, nil
+		}
 		m.isLoadingData = false
 		if msg.err != nil {
 			m.toastMessage = "Ошибка подключения к Docker: " + msg.err.Error()
@@ -353,6 +367,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.isLoadingData = true
+		m.loadSeq++
 		return m, m.loadDataCmd(msg.refreshDisk)
 
 	case tea.KeyMsg:
@@ -386,10 +401,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case msg.String() == "pgup":
 					m.modal.ViewScroll = max(0, m.modal.ViewScroll-maxVisible)
 					return m, nil
-				case msg.String() == "pgdown":
+				case msg.String() == "pgdown" || msg.String() == " ":
 					m.modal.ViewScroll = min(maxScroll, m.modal.ViewScroll+maxVisible)
 					return m, nil
-				case key.Matches(msg, m.keys.Cancel), key.Matches(msg, m.keys.Confirm), key.Matches(msg, m.keys.Quit), key.Matches(msg, m.keys.Select):
+				case key.Matches(msg, m.keys.Cancel), key.Matches(msg, m.keys.Confirm), key.Matches(msg, m.keys.Quit):
 					m.modal.Active = false
 					return m, nil
 				default:
@@ -448,6 +463,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toastMessage = "Обновление данных..."
 			m.toastIsError = false
 			m.isLoadingData = true
+			m.loadSeq++
 			return m, m.loadDataCmd(true)
 		}
 
@@ -464,6 +480,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) maybeRefreshDiskOnTabSwitch() (tea.Model, tea.Cmd) {
 	if !m.isDemo && !m.isLoadingData && (m.lastDiskAudit.IsZero() || time.Since(m.lastDiskAudit) >= diskRefreshInterval) {
 		m.isLoadingData = true
+		m.loadSeq++
 		return m, m.loadDataCmd(true)
 	}
 	return m, nil
@@ -870,7 +887,7 @@ func (m Model) executeModalActionCmd() tea.Cmd {
 				for _, it := range diskItems {
 					if targetSet[it.ID] {
 						totalReclaimed += it.Size
-						details = append(details, fmt.Sprintf("✅ %-35s Освобождено: %s", it.Name, cli.FormatBytesSigned(it.Size)))
+						details = append(details, fmt.Sprintf("✅ %s Освобождено: %s", cli.PadRight(cli.Truncate(it.Name, 36), 36), cli.FormatBytesSigned(it.Size)))
 					}
 				}
 				body := strings.Join(details, "\n") +
@@ -883,6 +900,14 @@ func (m Model) executeModalActionCmd() tea.Cmd {
 					modalText:  body,
 					demoTarget: modal.TargetIDs,
 				}
+			}
+		}
+
+		if svc == nil {
+			return actionDoneMsg{
+				actionType: modal.ActionType,
+				message:    "Docker клиент не инициализирован",
+				isError:    true,
 			}
 		}
 
@@ -936,12 +961,12 @@ func (m Model) executeModalActionCmd() tea.Cmd {
 				report, err := svc.PruneCategory(ctx, catID)
 				if err == nil {
 					totalReclaimed += report.SpaceReclaimed
-					details = append(details, fmt.Sprintf("✅ %-25s Освобождено: %s (удалено объектов: %d)",
-						report.Category, cli.FormatBytes(report.SpaceReclaimed), report.ItemsDeleted))
+					details = append(details, fmt.Sprintf("✅ %s Освобождено: %s (удалено объектов: %d)",
+						cli.PadRight(report.Category, 25), cli.FormatBytes(report.SpaceReclaimed), report.ItemsDeleted))
 				} else {
 					errCount++
 					logger.Error("Prune category %s error: %v", catID, err)
-					details = append(details, fmt.Sprintf("❌ %-25s Ошибка: %v", catID, err))
+					details = append(details, fmt.Sprintf("❌ %s Ошибка: %v", cli.PadRight(catID, 25), err))
 				}
 			}
 

@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"dockertrim/internal/docker"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func TestTruncateAndPadRightUTF8(t *testing.T) {
@@ -18,24 +21,56 @@ func TestTruncateAndPadRightUTF8(t *testing.T) {
 	if !utf8.ValidString(got) {
 		t.Fatalf("truncate produced invalid UTF-8: %q", got)
 	}
-	if len([]rune(got)) != 10 {
-		t.Errorf("expected 10 runes, got %d (%q)", len([]rune(got)), got)
+	if lipgloss.Width(got) != 10 {
+		t.Errorf("expected display width 10, got %d (%q)", lipgloss.Width(got), got)
 	}
 
 	padded := padRight("привет", 10)
-	if len([]rune(padded)) != 10 {
-		t.Errorf("expected padded rune length 10, got %d", len([]rune(padded)))
+	if lipgloss.Width(padded) != 10 {
+		t.Errorf("expected padded display width 10, got %d", lipgloss.Width(padded))
+	}
+}
+
+func TestStaleDataLoadedMsgIgnoredAndInitialLoadingFlag(t *testing.T) {
+	m := NewModel(nil, analyzer.DefaultIdleConfig(), analyzer.DefaultOOMConfig(), false)
+	if !m.isLoadingData || m.loadSeq != 1 {
+		t.Fatalf("expected isLoadingData=true and loadSeq=1 on startup, got loading=%v seq=%d", m.isLoadingData, m.loadSeq)
+	}
+
+	// Simulate manual refresh incrementing loadSeq to 2
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	m = next.(Model)
+	if m.loadSeq != 2 {
+		t.Fatalf("expected loadSeq=2 after refresh, got %d", m.loadSeq)
+	}
+
+	// Stale seq=1 arrives and MUST be ignored (keeping isLoadingData=true)
+	next, _ = m.Update(dataLoadedMsg{
+		seq:        1,
+		containers: []analyzer.ContainerMetrics{{ID: "stale", Name: "stale"}},
+	})
+	m = next.(Model)
+	if len(m.containers) != 0 || !m.isLoadingData {
+		t.Fatalf("stale dataLoadedMsg should have been ignored, got containers=%d loading=%v", len(m.containers), m.isLoadingData)
+	}
+
+	// Fresh seq=2 arrives and is applied
+	next, _ = m.Update(dataLoadedMsg{
+		seq:        2,
+		containers: []analyzer.ContainerMetrics{{ID: "fresh", Name: "fresh"}},
+	})
+	m = next.(Model)
+	if len(m.containers) != 1 || m.containers[0].ID != "fresh" || m.isLoadingData {
+		t.Fatalf("fresh dataLoadedMsg not applied properly: containers=%v loading=%v", m.containers, m.isLoadingData)
 	}
 }
 
 func TestDoubleConfirmationForVolumePrune(t *testing.T) {
 	m := NewModel(nil, analyzer.DefaultIdleConfig(), analyzer.DefaultOOMConfig(), true)
-	// Load initial mock data directly
 	msg := m.loadDataCmd(true)()
 	next, _ := m.Update(msg)
 	m = next.(Model)
 
-	// Switch to Disk tab and select the dangerous Unused Volumes item
 	m.currentTab = TabDisk
 	volIdx := -1
 	for i, it := range m.diskSummary.Items {
@@ -54,12 +89,19 @@ func TestDoubleConfirmationForVolumePrune(t *testing.T) {
 	if !m.modal.Active || !m.modal.IsDangerous || m.modal.ConfirmStep != 1 {
 		t.Fatalf("expected active dangerous modal at step 1, got %+v", m.modal)
 	}
+	// Render step 1 modal
+	if rendered := RenderModal(m.modal, 80, 24); !strings.Contains(rendered, "шаг 1/2") {
+		t.Errorf("expected step 1/2 label in dangerous prune modal")
+	}
 
 	// First 'y' -> advances to step 2 (must NOT start processing yet)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	m = next.(Model)
 	if m.isProcessing || m.modal.ConfirmStep != 2 {
 		t.Fatalf("expected step 2 confirmation before processing, got isProcessing=%v step=%d", m.isProcessing, m.modal.ConfirmStep)
+	}
+	if rendered := RenderModal(m.modal, 80, 24); !strings.Contains(rendered, "ШАГ 2/2") {
+		t.Errorf("expected ШАГ 2/2 warning in step 2 modal")
 	}
 
 	// Second 'y' -> starts processing
@@ -70,31 +112,54 @@ func TestDoubleConfirmationForVolumePrune(t *testing.T) {
 	}
 }
 
-func TestPrunePreservesContainerSelection(t *testing.T) {
+func TestPrunePreservesContainerSelectionAndDemoMutations(t *testing.T) {
 	m := NewModel(nil, analyzer.DefaultIdleConfig(), analyzer.DefaultOOMConfig(), true)
 	msg := m.loadDataCmd(true)()
 	next, _ := m.Update(msg)
 	m = next.(Model)
 
+	initialCount := len(m.containers)
 	firstID := m.containers[0].ID
 	m.selectedContainers[firstID] = true
 
-	// Simulate prune completion returning a report modal
+	// Prune must preserve container selection
 	next, _ = m.Update(actionDoneMsg{
 		actionType: "prune",
 		message:    "done",
 		showModal:  true,
 		modalTitle: "Report",
 		modalText:  "Reclaimed 1 GB",
+		demoTarget: []string{"build_cache"},
 	})
 	m = next.(Model)
-
 	if !m.selectedContainers[firstID] {
 		t.Errorf("expected container selection to be preserved after disk prune")
 	}
+
+	// Demo stop & remove mutations update in-memory slice
+	m.applyDemoMutation("stop", []string{firstID})
+	if m.containers[0].Status != "exited" {
+		t.Errorf("expected first container exited after demo stop, got %s", m.containers[0].Status)
+	}
+	m.applyDemoMutation("remove", []string{firstID})
+	if len(m.containers) != initialCount-1 {
+		t.Errorf("expected container count %d after demo remove, got %d", initialCount-1, len(m.containers))
+	}
 }
 
-func TestRenderSafetyOnSmallTerminalAndManyContainers(t *testing.T) {
+func TestRunBatchContainerActionCountsErrors(t *testing.T) {
+	ok, errs := runBatchContainerAction(context.Background(), []string{"a", "b", "c"}, func(_ context.Context, id string) error {
+		if id == "b" {
+			return errors.New("boom")
+		}
+		return nil
+	})
+	if ok != 2 || errs != 1 {
+		t.Errorf("expected ok=2 errs=1, got ok=%d errs=%d", ok, errs)
+	}
+}
+
+func TestRenderSafetyViewsAndModals(t *testing.T) {
 	containers := make([]analyzer.ContainerMetrics, 40)
 	for i := range containers {
 		containers[i] = analyzer.ContainerMetrics{
@@ -107,9 +172,34 @@ func TestRenderSafetyOnSmallTerminalAndManyContainers(t *testing.T) {
 		}
 	}
 
-	view := RenderContainersView(containers, map[string]bool{}, 25, 16*1024*1024*1024, 8*1024*1024*1024, "mem", 30, 14)
+	view := RenderContainersView(containers, map[string]bool{"id-25": true}, 25, 16*1024*1024*1024, 8*1024*1024*1024, "mem", 30, 14)
 	if !strings.Contains(view, "▲") || !strings.Contains(view, "▼") {
 		t.Errorf("expected viewport scroll indicators for 40 containers on height 14")
+	}
+
+	disk := analyzer.CalculateDiskSummary([]analyzer.ReclaimableItem{
+		{ID: "bc", Name: "Build Cache", Category: "Build Cache", Size: 1024 * 1024, Description: "cache"},
+		{ID: "vol", Name: "Unused Volumes", Category: "Unused Volumes", Size: 2048 * 1024, Description: "vols"},
+	}, 5*1024*1024)
+	diskView := RenderDiskView(disk, 0, 80)
+	if !strings.Contains(diskView, "Build Cache") || !strings.Contains(diskView, "Unused Volumes") {
+		t.Errorf("unexpected RenderDiskView output: %s", diskView)
+	}
+
+	procView := RenderProcessingModal("⠋", "Заголовок", "Идет работа...", 80)
+	if !strings.Contains(procView, "Заголовок") || !strings.Contains(procView, "Идет работа...") {
+		t.Errorf("unexpected RenderProcessingModal output: %s", procView)
+	}
+
+	viewerModal := ModalState{
+		Active:     true,
+		IsViewer:   true,
+		Title:      "Logs",
+		ViewText:   strings.Repeat("line\n", 50),
+		ViewScroll: 5,
+	}
+	if rendered := RenderModal(viewerModal, 80, 20); !strings.Contains(rendered, "Строки") {
+		t.Errorf("expected scroll indicator in viewer modal")
 	}
 
 	details := formatInspectDetails(docker.ContainerDetails{

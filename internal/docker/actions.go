@@ -50,11 +50,24 @@ func (s *DockerService) StopContainer(ctx context.Context, id string) error {
 
 // PauseContainer toggles pause/unpause for a container (freeing CPU while preserving memory).
 func (s *DockerService) PauseContainer(ctx context.Context, id string) error {
+	if s == nil || s.cli == nil {
+		return fmt.Errorf("docker client is nil")
+	}
 	logger.Info("Toggling pause for container: %s", id)
 	inspect, err := s.cli.ContainerInspect(ctx, id)
-	if err == nil && inspect.State != nil && inspect.State.Paused {
+	if err != nil {
+		logger.Error("Failed to inspect container %s before pause toggle: %v", id, err)
+		return err
+	}
+	if inspect.State != nil && inspect.State.Paused {
 		logger.Info("Container %s is currently paused, unpausing...", id)
 		err = s.cli.ContainerUnpause(ctx, id)
+	} else if inspect.State != nil && !inspect.State.Running {
+		status := inspect.State.Status
+		if status == "" {
+			status = "not running"
+		}
+		err = fmt.Errorf("нельзя поставить на паузу остановленный контейнер (статус: %s)", status)
 	} else {
 		err = s.cli.ContainerPause(ctx, id)
 	}

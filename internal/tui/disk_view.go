@@ -73,24 +73,24 @@ func RenderDiskView(
 		var riskBadge string
 		switch item.Risk {
 		case analyzer.RiskSafe:
-			riskBadge = safeStyle.Render(padRight("[Безопасно]", 15))
+			riskBadge = cli.PadRight(safeStyle.Render("[Безопасно]"), 15)
 		case analyzer.RiskCaution:
-			riskBadge = cautionStyle.Render(padRight("[Осторожно]", 15))
+			riskBadge = cli.PadRight(cautionStyle.Render("[Осторожно]"), 15)
 		case analyzer.RiskDangerous:
-			riskBadge = dangerStyle.Render(padRight("[ОПАСНО: ТОМА]", 15))
+			riskBadge = cli.PadRight(dangerStyle.Render("[ОПАСНО: ТОМА]"), 15)
 		default:
-			riskBadge = cautionStyle.Render(padRight("[Осторожно]", 15))
+			riskBadge = cli.PadRight(cautionStyle.Render("[Осторожно]"), 15)
 		}
 
-		sizeStr := cli.FormatBytesSigned(item.Size)
+		sizeStr := fmt.Sprintf("%10s", cli.FormatBytesSigned(item.Size))
 
-		rowContent := fmt.Sprintf("%-4s %s %s %10s   %s",
-			chk,
+		rowContent := strings.Join([]string{
+			cli.PadRight(chk, 4),
 			riskBadge,
-			padRight(truncate(item.Name, 34), 35),
+			cli.PadRight(cli.Truncate(item.Name, 35), 35),
 			sizeStr,
-			mutedStyle.Render(item.Description),
-		)
+			"  " + mutedStyle.Render(item.Description),
+		}, " ")
 
 		if i == cursorIndex {
 			rows = append(rows, RowCursorStyle.Width(panelWidth).Render("> "+rowContent))

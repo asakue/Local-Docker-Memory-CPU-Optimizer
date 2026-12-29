@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,8 +12,37 @@ import (
 
 	"dockertrim/internal/logger"
 
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/system"
+	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
 )
+
+// dockerAPIClient is the narrow subset of Docker SDK methods used by DockerService,
+// enabling deterministic unit tests with fake clients.
+type dockerAPIClient interface {
+	Ping(ctx context.Context) (types.Ping, error)
+	Info(ctx context.Context) (system.Info, error)
+	Close() error
+	ContainerList(ctx context.Context, options container.ListOptions) ([]types.Container, error)
+	ContainerInspect(ctx context.Context, containerID string) (types.ContainerJSON, error)
+	ContainerStats(ctx context.Context, containerID string, stream bool) (container.StatsResponseReader, error)
+	ContainerStatsOneShot(ctx context.Context, containerID string) (container.StatsResponseReader, error)
+	ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error
+	ContainerPause(ctx context.Context, containerID string) error
+	ContainerUnpause(ctx context.Context, containerID string) error
+	ContainerRestart(ctx context.Context, containerID string, options container.StopOptions) error
+	ContainerRemove(ctx context.Context, containerID string, options container.RemoveOptions) error
+	ContainerLogs(ctx context.Context, container string, options container.LogsOptions) (io.ReadCloser, error)
+	DiskUsage(ctx context.Context, options types.DiskUsageOptions) (types.DiskUsage, error)
+	BuildCachePrune(ctx context.Context, opts types.BuildCachePruneOptions) (*types.BuildCachePruneReport, error)
+	ImagesPrune(ctx context.Context, pruneFilters filters.Args) (image.PruneReport, error)
+	ContainersPrune(ctx context.Context, pruneFilters filters.Args) (container.PruneReport, error)
+	VolumesPrune(ctx context.Context, pruneFilters filters.Args) (volume.PruneReport, error)
+}
 
 type containerMeta struct {
 	startedAt      time.Time
@@ -29,25 +59,27 @@ type cpuSample struct {
 
 // DockerService wraps the Docker client with high-level operations and caching.
 type DockerService struct {
-	cli            *client.Client
+	cli            dockerAPIClient
 	mu             sync.RWMutex
 	metaCache      map[string]containerMeta
 	cpuCache       map[string]cpuSample
 	daemonMemTotal uint64
 }
 
-func newDockerService(cli *client.Client) *DockerService {
+func newDockerService(cli dockerAPIClient) *DockerService {
 	svc := &DockerService{
 		cli:       cli,
 		metaCache: make(map[string]containerMeta),
 		cpuCache:  make(map[string]cpuSample),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if info, err := cli.Info(ctx); err == nil && info.MemTotal > 0 {
-		svc.daemonMemTotal = uint64(info.MemTotal)
-		logger.Info("Docker daemon MemTotal: %d bytes", info.MemTotal)
+	if cli != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if info, err := cli.Info(ctx); err == nil && info.MemTotal > 0 {
+			svc.daemonMemTotal = uint64(info.MemTotal)
+			logger.Info("Docker daemon MemTotal: %d bytes", info.MemTotal)
+		}
 	}
 
 	return svc

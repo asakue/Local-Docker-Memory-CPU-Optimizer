@@ -216,12 +216,16 @@ func (s *DockerService) FetchContainerStats(ctx context.Context, containerID str
 	return cpu, mem, limit, customLimit, rx, tx, startedAt, nil
 }
 
-// EnrichContainerMetrics updates metrics for all running containers using a bounded worker pool.
+// EnrichContainerMetrics updates metrics for all running and paused containers using a bounded worker pool.
 func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers []analyzer.ContainerMetrics, hostTotalRAM uint64) []analyzer.ContainerMetrics {
+	if s == nil || s.cli == nil {
+		return containers
+	}
+
 	// Prune stale cache entries for containers that stopped or were removed
 	activeIDs := make(map[string]struct{}, len(containers))
 	for _, c := range containers {
-		if c.Status == "running" {
+		if c.Status == "running" || c.Status == "paused" {
 			activeIDs[c.ID] = struct{}{}
 		}
 	}
@@ -242,12 +246,12 @@ func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers [
 	var wg sync.WaitGroup
 
 	for i := range containers {
-		if containers[i].Status != "running" {
+		if containers[i].Status != "running" && containers[i].Status != "paused" {
 			continue
 		}
 
 		wg.Add(1)
-		go func(idx int, id string) {
+		go func(idx int, id, status string) {
 			defer wg.Done()
 
 			select {
@@ -266,6 +270,9 @@ func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers [
 				return
 			}
 
+			if status == "paused" {
+				cpu = 0
+			}
 			containers[idx].CPUPercent = cpu
 			containers[idx].MemoryUsage = mem
 			containers[idx].MemoryLimit = limit
@@ -275,7 +282,7 @@ func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers [
 			if !startedAt.IsZero() {
 				containers[idx].StartedAt = startedAt
 			}
-		}(i, containers[i].ID)
+		}(i, containers[i].ID, containers[i].Status)
 	}
 
 	wg.Wait()
