@@ -7,7 +7,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// ModalState represents the state of a confirmation dialog or viewer.
+// ModalState represents the state of a confirmation dialog or scrollable viewer.
 type ModalState struct {
 	Active      bool
 	Title       string
@@ -16,21 +16,52 @@ type ModalState struct {
 	TargetIDs   []string // container IDs or category IDs
 	TargetNames []string // container names or category names
 	IsDangerous bool
+	ConfirmStep int // 1 = initial confirm, 2 = final confirmation for dangerous volume prune
 	IsViewer    bool
 	ViewText    string
+	ViewScroll  int
 }
 
-// RenderModal renders a centered popup dialog.
-func RenderModal(modal ModalState, screenWidth int) string {
+// RenderModal renders a centered popup dialog clamped to terminal dimensions.
+func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 	if !modal.Active {
 		return ""
 	}
 
+	if screenWidth < 44 {
+		screenWidth = 44
+	}
+	if screenHeight < 16 {
+		screenHeight = 16
+	}
+
 	if modal.IsViewer {
+		boxWidth := min(84, max(40, screenWidth-6))
 		title := lipgloss.NewStyle().
 			Bold(true).
 			Foreground(ColorPrimary).
 			Render("📋  " + modal.Title)
+
+		lines := strings.Split(modal.ViewText, "\n")
+		maxVisible := max(6, screenHeight-14)
+		scroll := modal.ViewScroll
+		maxScroll := max(0, len(lines)-maxVisible)
+		if scroll > maxScroll {
+			scroll = maxScroll
+		}
+		if scroll < 0 {
+			scroll = 0
+		}
+
+		end := min(len(lines), scroll+maxVisible)
+		visibleText := strings.Join(lines[scroll:end], "\n")
+
+		var scrollInfo string
+		if len(lines) > maxVisible {
+			scrollInfo = lipgloss.NewStyle().
+				Foreground(ColorMuted).
+				Render(fmt.Sprintf("Строки %d–%d из %d  │  ↑/↓ / j/k прокрутка", scroll+1, end, len(lines)))
+		}
 
 		closeBtn := lipgloss.NewStyle().
 			Bold(true).
@@ -39,28 +70,45 @@ func RenderModal(modal ModalState, screenWidth int) string {
 			Padding(0, 2).
 			Render("[ Esc / Enter / q ] Закрыть")
 
-		content := lipgloss.JoinVertical(
-			lipgloss.Left,
+		parts := []string{
 			title,
 			"",
-			lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0")).Render(modal.ViewText),
+			lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0")).Width(boxWidth - 6).Render(visibleText),
 			"",
-			closeBtn,
-		)
+		}
+		if scrollInfo != "" {
+			parts = append(parts, scrollInfo)
+		}
+		parts = append(parts, closeBtn)
 
-		dialog := ModalBoxStyle.Width(76).Render(content)
+		dialog := ModalBoxStyle.Width(boxWidth).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
 		return lipgloss.PlaceHorizontal(screenWidth, lipgloss.Center, dialog)
 	}
 
+	boxWidth := min(66, max(40, screenWidth-6))
 	titleColor := ColorPrimary
 	if modal.IsDangerous {
 		titleColor = ColorDanger
 	}
 
+	titlePrefix := "⚠️  "
+	titleText := modal.Title
+	msgText := modal.Message
+	yesLabel := "[ Y / Enter ] Подтвердить"
+
+	if modal.IsDangerous && modal.ActionType == "prune" && modal.ConfirmStep == 2 {
+		titlePrefix = "🚨  "
+		titleText = "ПОДТВЕРДИТЕ ПОВТОРНО (ШАГ 2/2): УДАЛЕНИЕ ТОМОВ!"
+		msgText = "Выбранные тома (Volumes) и данные в них будут удалены БЕЗВОЗВРАТНО.\nВы абсолютно уверены, что хотите продолжить?"
+		yesLabel = "[ Y / Enter ] ДА, УДАЛИТЬ НАВСЕГДА"
+	} else if modal.IsDangerous && modal.ActionType == "prune" {
+		yesLabel = "[ Y / Enter ] Далее (шаг 1/2)"
+	}
+
 	title := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(titleColor).
-		Render("⚠️  " + modal.Title)
+		Render(titlePrefix + titleText)
 
 	var targetsList string
 	if len(modal.TargetNames) > 0 {
@@ -81,7 +129,7 @@ func RenderModal(modal ModalState, screenWidth int) string {
 		Foreground(lipgloss.Color("#FFFFFF")).
 		Background(titleColor).
 		Padding(0, 2).
-		Render("[ Y ] Подтвердить")
+		Render(yesLabel)
 
 	btnNo := lipgloss.NewStyle().
 		Bold(true).
@@ -96,22 +144,34 @@ func RenderModal(modal ModalState, screenWidth int) string {
 		lipgloss.Left,
 		title,
 		"",
-		modal.Message,
+		lipgloss.NewStyle().Width(boxWidth-6).Render(msgText),
 		targetsList,
 		"",
 		buttons,
 	)
 
-	dialog := ModalBoxStyle.Width(60).Render(content)
+	dialog := ModalBoxStyle.
+		BorderForeground(titleColor).
+		Width(boxWidth).
+		Render(content)
 	return lipgloss.PlaceHorizontal(screenWidth, lipgloss.Center, dialog)
 }
 
-// RenderProcessingModal renders an animated progress dialog during long-running tasks.
-func RenderProcessingModal(spView, message string, screenWidth int) string {
+// RenderProcessingModal renders an animated progress dialog during async operations.
+func RenderProcessingModal(spView, titleText, message string, screenWidth int) string {
+	if screenWidth < 44 {
+		screenWidth = 44
+	}
+	boxWidth := min(72, max(40, screenWidth-6))
+
+	if titleText == "" {
+		titleText = "⏳  ВЫПОЛНЕНИЕ ОПЕРАЦИИ DOCKER..."
+	}
+
 	title := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(ColorPrimary).
-		Render("🧹  ВЫПОЛНЯЕТСЯ ОЧИСТКА DOCKER...")
+		Render(titleText)
 
 	spinnerLine := fmt.Sprintf("  %s  %s",
 		spView,
@@ -120,11 +180,12 @@ func RenderProcessingModal(spView, message string, screenWidth int) string {
 
 	subtext := lipgloss.NewStyle().
 		Foreground(ColorMuted).
-		Render("  Пожалуйста, подождите: Docker удаляет выбранные данные и освобождает диск.\n  В зависимости от объема кэша операция может занять от 2 до 10 секунд...")
+		Width(boxWidth - 6).
+		Render("  Пожалуйста, подождите: операция выполняется через Docker Daemon...")
 
 	box := ModalBoxStyle.
 		BorderForeground(ColorSafe).
-		Width(72).
+		Width(boxWidth).
 		Render(lipgloss.JoinVertical(
 			lipgloss.Left,
 			title,

@@ -51,6 +51,9 @@ func AnalyzeIdle(c *ContainerMetrics, cfg IdleConfig, now time.Time) {
 	} else if !c.Created.IsZero() {
 		uptime = now.Sub(c.Created)
 	}
+	if uptime < 0 {
+		uptime = 0
+	}
 
 	// If container has been running longer than MinDuration, with CPU below threshold and no network reception
 	if uptime >= cfg.MinDuration && c.CPUPercent <= cfg.CPUThresholdPercent && c.NetRxBytes == 0 {

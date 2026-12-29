@@ -22,8 +22,9 @@ func (s *DockerService) ListContainers(ctx context.Context) ([]analyzer.Containe
 		name := ""
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
-		} else {
-			name = c.ID[:12]
+		}
+		if name == "" {
+			name = ShortID(c.ID)
 		}
 
 		// Compose project name label
@@ -35,13 +36,13 @@ func (s *DockerService) ListContainers(ctx context.Context) ([]analyzer.Containe
 		createdTime := time.Unix(c.Created, 0)
 
 		metric := analyzer.ContainerMetrics{
-			ID:          c.ID,
-			Name:        name,
-			Project:     project,
-			Image:       c.Image,
-			Status:      c.State, // running, exited, paused
-			State:       c.Status,
-			Created:     createdTime,
+			ID:      c.ID,
+			Name:    name,
+			Project: project,
+			Image:   c.Image,
+			Status:  c.State, // running, exited, paused
+			State:   c.Status,
+			Created: createdTime,
 		}
 
 		result = append(result, metric)
@@ -49,4 +50,3 @@ func (s *DockerService) ListContainers(ctx context.Context) ([]analyzer.Containe
 
 	return result, nil
 }
-

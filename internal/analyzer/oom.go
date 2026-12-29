@@ -50,4 +50,3 @@ func AnalyzeMemory(c *ContainerMetrics, hostTotalRAM uint64, cfg OOMConfig) {
 		}
 	}
 }
-

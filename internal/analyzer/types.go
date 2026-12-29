@@ -29,12 +29,12 @@ type ContainerMetrics struct {
 	NetTxBytes     uint64    `json:"net_tx_bytes"`
 
 	// Analysis fields
-	IsIdle         bool      `json:"is_idle"`
+	IsIdle         bool          `json:"is_idle"`
 	IdleDuration   time.Duration `json:"idle_duration"`
-	MemoryPercent  float64   `json:"memory_percent"` // % of container limit or % of host RAM
-	IsOOMWarning   bool      `json:"is_oom_warning"` // >80% limit
-	IsOOMCritical  bool      `json:"is_oom_critical"` // >90% limit
-	IsHostRAMAlert bool      `json:"is_host_ram_alert"` // >30% host RAM when no limit
+	MemoryPercent  float64       `json:"memory_percent"`    // % of container limit or % of host RAM
+	IsOOMWarning   bool          `json:"is_oom_warning"`    // >80% limit
+	IsOOMCritical  bool          `json:"is_oom_critical"`   // >90% limit
+	IsHostRAMAlert bool          `json:"is_host_ram_alert"` // >30% host RAM when no limit
 }
 
 // ReclaimableItem represents an item or category of disk space that can be reclaimed.
@@ -69,4 +69,3 @@ type SystemReport struct {
 	Containers       []ContainerMetrics `json:"containers"`
 	Disk             DiskAuditSummary   `json:"disk"`
 }
-

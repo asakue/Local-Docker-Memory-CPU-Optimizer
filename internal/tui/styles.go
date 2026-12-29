@@ -3,13 +3,13 @@ package tui
 import "github.com/charmbracelet/lipgloss"
 
 var (
-	ColorPrimary   = lipgloss.Color("#00D7D7")
-	ColorSecondary = lipgloss.Color("#7D56F4")
-	ColorSafe      = lipgloss.Color("#00FF87")
-	ColorWarning   = lipgloss.Color("#FFAF00")
-	ColorDanger    = lipgloss.Color("#FF4136")
-	ColorMuted     = lipgloss.Color("#626262")
-	ColorBackground= lipgloss.Color("#1A1B26")
+	ColorPrimary    = lipgloss.Color("#00D7D7")
+	ColorSecondary  = lipgloss.Color("#7D56F4")
+	ColorSafe       = lipgloss.Color("#00FF87")
+	ColorWarning    = lipgloss.Color("#FFAF00")
+	ColorDanger     = lipgloss.Color("#FF4136")
+	ColorMuted      = lipgloss.Color("#626262")
+	ColorBackground = lipgloss.Color("#1A1B26")
 
 	TitleStyle = lipgloss.NewStyle().
 			Bold(true).
@@ -73,7 +73,7 @@ var (
 
 	SuccessToast = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#FFFFFF")).
+			Foreground(lipgloss.Color("#000000")).
 			Background(ColorSafe).
 			Padding(0, 2)
 
@@ -83,4 +83,3 @@ var (
 			Background(ColorDanger).
 			Padding(0, 2)
 )
-

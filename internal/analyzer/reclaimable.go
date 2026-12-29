@@ -16,19 +16,23 @@ func ClassifyRisk(category string) RiskLevel {
 
 // CalculateDiskSummary sums up reclaimable space per risk tier and selects safe items by default.
 func CalculateDiskSummary(items []ReclaimableItem, totalDockerSpace int64) DiskAuditSummary {
+	if totalDockerSpace < 0 {
+		totalDockerSpace = 0
+	}
+
 	summary := DiskAuditSummary{
 		TotalDockerSpace: totalDockerSpace,
 		Items:            make([]ReclaimableItem, len(items)),
 	}
 
 	for i, item := range items {
+		if item.Size < 0 {
+			item.Size = 0
+		}
+
 		// Default selection: select Safe items by default, leave Caution/Dangerous unchecked
 		item.Risk = ClassifyRisk(item.Category)
-		if item.Risk == RiskSafe {
-			item.Selected = true
-		} else {
-			item.Selected = false
-		}
+		item.Selected = item.Risk == RiskSafe
 
 		switch item.Risk {
 		case RiskSafe:
@@ -48,11 +52,11 @@ func CalculateDiskSummary(items []ReclaimableItem, totalDockerSpace int64) DiskA
 // BuildSystemReport constructs an overall analytics snapshot.
 func BuildSystemReport(containers []ContainerMetrics, disk DiskAuditSummary, hostTotalRAM, hostUsedRAM uint64, idleCfg IdleConfig, oomCfg OOMConfig) SystemReport {
 	report := SystemReport{
-		HostTotalRAM:     hostTotalRAM,
-		HostUsedRAM:      hostUsedRAM,
-		ContainersTotal:  len(containers),
-		Containers:       containers,
-		Disk:             disk,
+		HostTotalRAM:    hostTotalRAM,
+		HostUsedRAM:     hostUsedRAM,
+		ContainersTotal: len(containers),
+		Containers:      containers,
+		Disk:            disk,
 	}
 
 	for _, c := range containers {
@@ -70,4 +74,3 @@ func BuildSystemReport(containers []ContainerMetrics, disk DiskAuditSummary, hos
 
 	return report
 }
-

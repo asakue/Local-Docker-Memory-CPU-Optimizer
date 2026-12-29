@@ -23,9 +23,16 @@ jobs:
           go-version: '1.27.x'
           cache: true
 
-      - name: Run Tests
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Tests (with race detector on Unix)
+        if: runner.os != 'Windows'
+        run: go test -v -race ./...
+
+      - name: Run Tests (Windows)
+        if: runner.os == 'Windows'
         run: go test -v ./...
 
       - name: Build Binary
         run: go build -v .
-

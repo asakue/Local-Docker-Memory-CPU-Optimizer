@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -27,24 +28,42 @@ func DefaultAppConfig() AppConfig {
 
 // LoadAppConfig attempts to load configuration from .dockertrim.json in current directory or user home.
 func LoadAppConfig() AppConfig {
-	cfg := DefaultAppConfig()
+	cfg, _, _ := LoadAppConfigWithSource()
+	return cfg
+}
 
+// LoadAppConfigFromPath loads configuration from a specific JSON file path.
+func LoadAppConfigFromPath(path string) (AppConfig, error) {
+	cfg := DefaultAppConfig()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return DefaultAppConfig(), fmt.Errorf("failed to parse config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadAppConfigWithSource attempts to load .dockertrim.json from current directory or user home,
+// returning the parsed config, the resolved source path (empty if defaults were used), and any parse error.
+func LoadAppConfigWithSource() (AppConfig, string, error) {
 	// 1. Check current directory
-	if data, err := os.ReadFile(".dockertrim.json"); err == nil {
-		_ = json.Unmarshal(data, &cfg)
-		return cfg
+	if _, err := os.Stat(".dockertrim.json"); err == nil {
+		cfg, parseErr := LoadAppConfigFromPath(".dockertrim.json")
+		return cfg, ".dockertrim.json", parseErr
 	}
 
 	// 2. Check user home directory
 	if home, err := os.UserHomeDir(); err == nil {
 		homePath := filepath.Join(home, ".dockertrim.json")
-		if data, err := os.ReadFile(homePath); err == nil {
-			_ = json.Unmarshal(data, &cfg)
-			return cfg
+		if _, err := os.Stat(homePath); err == nil {
+			cfg, parseErr := LoadAppConfigFromPath(homePath)
+			return cfg, homePath, parseErr
 		}
 	}
 
-	return cfg
+	return DefaultAppConfig(), "", nil
 }
 
 // ToIdleConfig converts AppConfig into IdleConfig.
@@ -65,4 +84,3 @@ func (c AppConfig) ToIdleConfig() IdleConfig {
 		IgnoredContainers:   c.IgnoredContainers,
 	}
 }
-

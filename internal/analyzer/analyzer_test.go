@@ -1,6 +1,8 @@
 package analyzer
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -150,3 +152,39 @@ func TestReclaimableRiskAndSummary(t *testing.T) {
 	}
 }
 
+func TestCalculateDiskSummaryClampsNegativeValues(t *testing.T) {
+	items := []ReclaimableItem{
+		{ID: "neg", Category: "Build Cache", Size: -500},
+	}
+	summary := CalculateDiskSummary(items, -1000)
+	if summary.TotalDockerSpace != 0 {
+		t.Errorf("expected TotalDockerSpace 0, got %d", summary.TotalDockerSpace)
+	}
+	if summary.SafeReclaimable != 0 || summary.Items[0].Size != 0 {
+		t.Errorf("expected negative item size clamped to 0, got %+v", summary)
+	}
+}
+
+func TestLoadAppConfigFromPath(t *testing.T) {
+	tmp := t.TempDir()
+	validPath := filepath.Join(tmp, ".dockertrim.json")
+	if err := os.WriteFile(validPath, []byte(`{"idle_hours": 4.5, "ignored_projects": ["db"]}`), 0644); err != nil {
+		t.Fatalf("write valid config: %v", err)
+	}
+
+	cfg, err := LoadAppConfigFromPath(validPath)
+	if err != nil {
+		t.Fatalf("LoadAppConfigFromPath valid failed: %v", err)
+	}
+	if cfg.IdleHours != 4.5 || cfg.IdleCPU != 0.1 || len(cfg.IgnoredProjects) != 1 || cfg.IgnoredProjects[0] != "db" {
+		t.Errorf("unexpected parsed config: %+v", cfg)
+	}
+
+	invalidPath := filepath.Join(tmp, "bad.json")
+	if err := os.WriteFile(invalidPath, []byte(`{bad json`), 0644); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	if _, err := LoadAppConfigFromPath(invalidPath); err == nil {
+		t.Errorf("expected error for malformed JSON config")
+	}
+}

@@ -20,23 +20,25 @@ func RenderDiskView(
 		return lipgloss.NewStyle().Padding(2, 4).Render("Аудит диска завершен: объекты для очистки не обнаружены.\nНажмите 'R' для повторного сканирования.")
 	}
 
+	panelWidth := max(60, width-4)
+
 	// 1. Top Summary Banner
 	var selectedBytes int64
 	for _, it := range disk.Items {
-		if it.Selected {
+		if it.Selected && it.Size > 0 {
 			selectedBytes += it.Size
 		}
 	}
 
-	totalDockerStr := cli.FormatBytes(uint64(disk.TotalDockerSpace))
-	safeReclaimStr := cli.FormatBytes(uint64(disk.SafeReclaimable))
-	selectedStr := cli.FormatBytes(uint64(selectedBytes))
+	totalDockerStr := cli.FormatBytesSigned(disk.TotalDockerSpace)
+	safeReclaimStr := cli.FormatBytesSigned(disk.SafeReclaimable)
+	selectedStr := cli.FormatBytesSigned(selectedBytes)
 
 	headerBox := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(ColorPrimary).
 		Padding(1, 2).
-		Width(width - 4).
+		Width(panelWidth).
 		Render(fmt.Sprintf(
 			"💾 ВСЕГО ЗАНИМАЕТ DOCKER: %s\n"+
 				"🟢 ДОСТУПНО ДЛЯ БЕЗОПАСНОГО ОСВОБОЖДЕНИЯ: %s\n"+
@@ -53,9 +55,14 @@ func RenderDiskView(
 		Foreground(lipgloss.Color("#FFFFFF")).
 		Background(lipgloss.Color("#252535")).
 		Padding(0, 1).
-		Width(width-4).
+		Width(panelWidth).
 		Render(" КАТЕГОРИИ ДЛЯ ОЧИСТКИ (Пробел — отметить / снять, Enter — очистить выбранное)"),
 	)
+
+	safeStyle := lipgloss.NewStyle().Foreground(ColorSafe)
+	cautionStyle := lipgloss.NewStyle().Foreground(ColorWarning)
+	dangerStyle := lipgloss.NewStyle().Foreground(ColorDanger)
+	mutedStyle := lipgloss.NewStyle().Foreground(ColorMuted)
 
 	for i, item := range disk.Items {
 		chk := "[ ]"
@@ -66,27 +73,29 @@ func RenderDiskView(
 		var riskBadge string
 		switch item.Risk {
 		case analyzer.RiskSafe:
-			riskBadge = lipgloss.NewStyle().Foreground(ColorSafe).Render("[Безопасно]")
+			riskBadge = safeStyle.Render(padRight("[Безопасно]", 15))
 		case analyzer.RiskCaution:
-			riskBadge = lipgloss.NewStyle().Foreground(ColorWarning).Render("[Осторожно]")
+			riskBadge = cautionStyle.Render(padRight("[Осторожно]", 15))
 		case analyzer.RiskDangerous:
-			riskBadge = lipgloss.NewStyle().Foreground(ColorDanger).Render("[ОПАСНО: ТОМА]")
+			riskBadge = dangerStyle.Render(padRight("[ОПАСНО: ТОМА]", 15))
+		default:
+			riskBadge = cautionStyle.Render(padRight("[Осторожно]", 15))
 		}
 
-		sizeStr := cli.FormatBytes(uint64(item.Size))
+		sizeStr := cli.FormatBytesSigned(item.Size)
 
-		rowContent := fmt.Sprintf("%-4s %-16s %-32s %10s   %s",
+		rowContent := fmt.Sprintf("%-4s %s %s %10s   %s",
 			chk,
 			riskBadge,
-			item.Name,
+			padRight(truncate(item.Name, 34), 35),
 			sizeStr,
-			lipgloss.NewStyle().Foreground(ColorMuted).Render(item.Description),
+			mutedStyle.Render(item.Description),
 		)
 
 		if i == cursorIndex {
-			rows = append(rows, RowCursorStyle.Width(width-4).Render("> "+rowContent))
+			rows = append(rows, RowCursorStyle.Width(panelWidth).Render("> "+rowContent))
 		} else if item.Selected {
-			rows = append(rows, RowSelectedStyle.Width(width-4).Render("  "+rowContent))
+			rows = append(rows, RowSelectedStyle.Width(panelWidth).Render("  "+rowContent))
 		} else {
 			rows = append(rows, "  "+rowContent)
 		}
@@ -96,9 +105,8 @@ func RenderDiskView(
 	safetyNote := lipgloss.NewStyle().
 		Foreground(ColorMuted).
 		MarginTop(1).
-		Render("🛡️  Защита данных: Непривязанные тома (Unused Volumes) исключены из автоочистки,\n   чтобы предотвратить случайное удаление локальных баз данных (PostgreSQL, MySQL и др.).")
+		Render("🛡️  Защита данных: Непривязанные тома (Unused Volumes) исключены из автоочистки\n   и требуют двойного подтверждения, чтобы защитить локальные базы данных (PostgreSQL, MySQL и др.).")
 
 	itemsList := strings.Join(rows, "\n")
 	return lipgloss.JoinVertical(lipgloss.Left, headerBox, "", itemsList, safetyNote)
 }
-

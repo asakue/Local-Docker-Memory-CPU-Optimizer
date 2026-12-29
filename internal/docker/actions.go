@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,24 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 )
 
+const maxLogReadBytes = 2 * 1024 * 1024 // 2 MiB cap for container logs
+
+var sensitiveEnvKeywords = []string{
+	"SECRET",
+	"PASSWORD",
+	"PASSWD",
+	"TOKEN",
+	"KEY",
+	"AUTH",
+	"CREDENTIAL",
+	"PRIVATE",
+	"DSN",
+	"COOKIE",
+	"BEARER",
+	"JWT",
+	"CERT",
+}
+
 // StopContainer stops a container gracefully.
 func (s *DockerService) StopContainer(ctx context.Context, id string) error {
 	logger.Info("Stopping container: %s", id)
@@ -24,14 +43,14 @@ func (s *DockerService) StopContainer(ctx context.Context, id string) error {
 		logger.Error("Failed to stop container %s: %v", id, err)
 		return err
 	}
+	s.InvalidateContainer(id)
 	logger.Info("Successfully stopped container: %s", id)
 	return nil
 }
 
-// PauseContainer pauses processes inside a container (freeing CPU while preserving memory).
+// PauseContainer toggles pause/unpause for a container (freeing CPU while preserving memory).
 func (s *DockerService) PauseContainer(ctx context.Context, id string) error {
 	logger.Info("Toggling pause for container: %s", id)
-	// Check if already paused
 	inspect, err := s.cli.ContainerInspect(ctx, id)
 	if err == nil && inspect.State != nil && inspect.State.Paused {
 		logger.Info("Container %s is currently paused, unpausing...", id)
@@ -43,6 +62,7 @@ func (s *DockerService) PauseContainer(ctx context.Context, id string) error {
 		logger.Error("Failed to toggle pause for container %s: %v", id, err)
 		return err
 	}
+	s.InvalidateContainer(id)
 	return nil
 }
 
@@ -52,8 +72,10 @@ func (s *DockerService) UnpauseContainer(ctx context.Context, id string) error {
 	err := s.cli.ContainerUnpause(ctx, id)
 	if err != nil {
 		logger.Error("Failed to unpause container %s: %v", id, err)
+		return err
 	}
-	return err
+	s.InvalidateContainer(id)
+	return nil
 }
 
 // RestartContainer restarts a container.
@@ -62,8 +84,10 @@ func (s *DockerService) RestartContainer(ctx context.Context, id string) error {
 	err := s.cli.ContainerRestart(ctx, id, container.StopOptions{})
 	if err != nil {
 		logger.Error("Failed to restart container %s: %v", id, err)
+		return err
 	}
-	return err
+	s.InvalidateContainer(id)
+	return nil
 }
 
 // RemoveContainer removes a container forcefully if needed.
@@ -72,12 +96,18 @@ func (s *DockerService) RemoveContainer(ctx context.Context, id string) error {
 	err := s.cli.ContainerRemove(ctx, id, container.RemoveOptions{Force: true})
 	if err != nil {
 		logger.Error("Failed to remove container %s: %v", id, err)
+		return err
 	}
-	return err
+	s.InvalidateContainer(id)
+	return nil
 }
 
 // FetchContainerLogs fetches the last N lines of stdout and stderr from a container.
 func (s *DockerService) FetchContainerLogs(ctx context.Context, id string, tail int) (string, error) {
+	if tail <= 0 {
+		tail = 100
+	}
+
 	opts := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -92,26 +122,42 @@ func (s *DockerService) FetchContainerLogs(ctx context.Context, id string, tail 
 	}
 	defer reader.Close()
 
-	var stdout, stderr bytes.Buffer
-	_, err = stdcopy.StdCopy(&stdout, &stderr, reader)
+	// Buffer raw stream with a safety cap so TTY containers don't lose bytes on stdcopy fallback
+	raw, err := io.ReadAll(io.LimitReader(reader, maxLogReadBytes))
 	if err != nil {
-		raw, _ := io.ReadAll(reader)
-		return string(raw), nil
+		logger.Error("Failed to read log stream for container %s: %v", id, err)
+		return "", err
 	}
 
-	output := stdout.String()
-	if stderr.Len() > 0 {
-		if output != "" {
-			output += "\n--- STDERR ---\n"
+	return decodeLogStream(raw), nil
+}
+
+func decodeLogStream(raw []byte) string {
+	if len(raw) == 0 {
+		return "(Нет логов или контейнер не производил вывод в консоль)"
+	}
+
+	var stdout, stderr bytes.Buffer
+	if _, err := stdcopy.StdCopy(&stdout, &stderr, bytes.NewReader(raw)); err == nil {
+		output := stdout.String()
+		if stderr.Len() > 0 {
+			if output != "" {
+				output += "\n--- STDERR ---\n"
+			}
+			output += stderr.String()
 		}
-		output += stderr.String()
+		if strings.TrimSpace(output) != "" {
+			return output
+		}
+		return "(Нет логов или контейнер не производил вывод в консоль)"
 	}
 
-	if strings.TrimSpace(output) == "" {
-		return "(Нет логов или контейнер не производил вывод в консоль)", nil
+	// Fallback for TTY containers (non-multiplexed raw stream)
+	out := string(raw)
+	if strings.TrimSpace(out) == "" {
+		return "(Нет логов или контейнер не производил вывод в консоль)"
 	}
-
-	return output, nil
+	return out
 }
 
 // ContainerDetails holds detailed inspection information.
@@ -139,10 +185,15 @@ func (s *DockerService) InspectContainerDetails(ctx context.Context, id string) 
 	ip := ""
 	if inspect.NetworkSettings != nil {
 		ip = inspect.NetworkSettings.IPAddress
-		if ip == "" {
-			for _, net := range inspect.NetworkSettings.Networks {
-				if net.IPAddress != "" {
-					ip = net.IPAddress
+		if ip == "" && len(inspect.NetworkSettings.Networks) > 0 {
+			netNames := make([]string, 0, len(inspect.NetworkSettings.Networks))
+			for k := range inspect.NetworkSettings.Networks {
+				netNames = append(netNames, k)
+			}
+			sort.Strings(netNames)
+			for _, k := range netNames {
+				if n := inspect.NetworkSettings.Networks[k]; n != nil && n.IPAddress != "" {
+					ip = n.IPAddress
 					break
 				}
 			}
@@ -153,40 +204,39 @@ func (s *DockerService) InspectContainerDetails(ctx context.Context, id string) 
 	if inspect.NetworkSettings != nil && inspect.NetworkSettings.Ports != nil {
 		for p, bindings := range inspect.NetworkSettings.Ports {
 			for _, b := range bindings {
-				ports = append(ports, fmt.Sprintf("%s:%s -> %s", b.HostIP, b.HostPort, p))
+				hostIP := b.HostIP
+				if hostIP == "" {
+					hostIP = "0.0.0.0"
+				}
+				ports = append(ports, fmt.Sprintf("%s:%s -> %s", hostIP, b.HostPort, p))
 			}
 		}
+		sort.Strings(ports)
 	}
 
 	var mounts []string
 	for _, m := range inspect.Mounts {
 		mounts = append(mounts, fmt.Sprintf("%s (%s -> %s)", m.Type, m.Source, m.Destination))
 	}
+	sort.Strings(mounts)
 
+	image := inspect.Image
 	cmd := ""
-	if inspect.Config != nil && len(inspect.Config.Cmd) > 0 {
-		cmd = strings.Join(inspect.Config.Cmd, " ")
-	}
-
 	var envFiltered []string
 	if inspect.Config != nil {
-		for _, e := range inspect.Config.Env {
-			upper := strings.ToUpper(e)
-			if strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "KEY") {
-				parts := strings.SplitN(e, "=", 2)
-				if len(parts) == 2 {
-					envFiltered = append(envFiltered, parts[0]+"=********")
-					continue
-				}
-			}
-			envFiltered = append(envFiltered, e)
+		if inspect.Config.Image != "" {
+			image = inspect.Config.Image
 		}
+		if len(inspect.Config.Cmd) > 0 {
+			cmd = strings.Join(inspect.Config.Cmd, " ")
+		}
+		envFiltered = redactEnvVars(inspect.Config.Env)
 	}
 
 	return ContainerDetails{
 		ID:           inspect.ID,
 		Name:         name,
-		Image:        inspect.Config.Image,
+		Image:        image,
 		IPAddress:    ip,
 		Ports:        ports,
 		Mounts:       mounts,
@@ -194,6 +244,33 @@ func (s *DockerService) InspectContainerDetails(ctx context.Context, id string) 
 		Command:      cmd,
 		RestartCount: inspect.RestartCount,
 	}, nil
+}
+
+func redactEnvVars(env []string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	result := make([]string, 0, len(env))
+	for _, e := range env {
+		parts := strings.SplitN(e, "=", 2)
+		if len(parts) == 2 && isSensitiveEnvKey(parts[0]) {
+			result = append(result, parts[0]+"=********")
+			continue
+		}
+		result = append(result, e)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func isSensitiveEnvKey(key string) bool {
+	upper := strings.ToUpper(key)
+	for _, kw := range sensitiveEnvKeywords {
+		if strings.Contains(upper, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // PruneReport reports bytes reclaimed from a prune operation.
@@ -315,16 +392,32 @@ func (s *DockerService) PruneCategory(ctx context.Context, categoryID string) (P
 		}, nil
 
 	case "unused_volumes":
-		report, err := s.cli.VolumesPrune(ctx, filters.NewArgs())
-		if err != nil {
-			logger.Error("VolumesPrune failed: %v", err)
-			return PruneReport{Category: "Unused Volumes", Error: err}, fmt.Errorf("ошибка очистки томов: %w", err)
+		// Strategy 1: all=true (required on Docker Engine v23+ / API >= 1.42 to prune named unused volumes)
+		fAll := filters.NewArgs()
+		fAll.Add("all", "true")
+		report, err := s.cli.VolumesPrune(ctx, fAll)
+		if err == nil {
+			logger.Info("VolumesPrune(all=true) succeeded: reclaimed %d bytes, %d volumes deleted", report.SpaceReclaimed, len(report.VolumesDeleted))
+			return PruneReport{
+				Category:       "Unused Volumes",
+				SpaceReclaimed: report.SpaceReclaimed,
+				ItemsDeleted:   len(report.VolumesDeleted),
+			}, nil
 		}
-		logger.Info("VolumesPrune succeeded: reclaimed %d bytes, %d volumes deleted", report.SpaceReclaimed, len(report.VolumesDeleted))
+
+		logger.Warn("VolumesPrune(all=true) failed: %v. Retrying without 'all' filter...", err)
+
+		// Strategy 2: fallback for older Docker daemons (< API 1.42)
+		report2, err2 := s.cli.VolumesPrune(ctx, filters.NewArgs())
+		if err2 != nil {
+			logger.Error("VolumesPrune failed: %v", err2)
+			return PruneReport{Category: "Unused Volumes", Error: err2}, fmt.Errorf("ошибка очистки томов: %w", err2)
+		}
+		logger.Info("VolumesPrune(default) succeeded: reclaimed %d bytes, %d volumes deleted", report2.SpaceReclaimed, len(report2.VolumesDeleted))
 		return PruneReport{
 			Category:       "Unused Volumes",
-			SpaceReclaimed: report.SpaceReclaimed,
-			ItemsDeleted:   len(report.VolumesDeleted),
+			SpaceReclaimed: report2.SpaceReclaimed,
+			ItemsDeleted:   len(report2.VolumesDeleted),
 		}, nil
 
 	default:

@@ -16,6 +16,10 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 		return analyzer.DiskAuditSummary{}, fmt.Errorf("failed to get disk usage: %w", err)
 	}
 
+	return buildDiskAuditSummary(du), nil
+}
+
+func buildDiskAuditSummary(du types.DiskUsage) analyzer.DiskAuditSummary {
 	var items []analyzer.ReclaimableItem
 	var totalSpace int64
 
@@ -23,13 +27,17 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 	var buildCacheSize int64
 	var buildCacheCount int
 	for _, bc := range du.BuildCache {
-		totalSpace += bc.Size
+		if bc.Size > 0 {
+			totalSpace += bc.Size
+		}
 		if !bc.InUse {
-			buildCacheSize += bc.Size
+			if bc.Size > 0 {
+				buildCacheSize += bc.Size
+			}
 			buildCacheCount++
 		}
 	}
-	if buildCacheSize > 0 {
+	if buildCacheSize > 0 || buildCacheCount > 0 {
 		items = append(items, analyzer.ReclaimableItem{
 			ID:          "build_cache",
 			Name:        "Docker Build Cache (BuildKit)",
@@ -45,24 +53,37 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 	var danglingCount int
 	var unusedImagesSize int64
 	var unusedImagesCount int
+	var fallbackImagesTotal int64
 
 	for _, img := range du.Images {
-		totalSpace += img.Size
-		isDangling := false
-		if len(img.RepoTags) == 0 || (len(img.RepoTags) == 1 && img.RepoTags[0] == "<none>:<none>") {
-			isDangling = true
+		uniqueSize := img.Size
+		if img.SharedSize > 0 && img.Size >= img.SharedSize {
+			uniqueSize = img.Size - img.SharedSize
 		}
+		if uniqueSize < 0 {
+			uniqueSize = 0
+		}
+		fallbackImagesTotal += uniqueSize
+
+		isDangling := len(img.RepoTags) == 0 || (len(img.RepoTags) == 1 && img.RepoTags[0] == "<none>:<none>")
 
 		if isDangling {
-			danglingSize += img.Size
+			danglingSize += uniqueSize
 			danglingCount++
 		} else if img.Containers == 0 {
-			unusedImagesSize += img.Size
+			unusedImagesSize += uniqueSize
 			unusedImagesCount++
 		}
 	}
 
-	if danglingSize > 0 {
+	// Use Docker's deduplicated LayersSize when reported to avoid double-counting shared layers
+	if du.LayersSize > 0 {
+		totalSpace += du.LayersSize
+	} else {
+		totalSpace += fallbackImagesTotal
+	}
+
+	if danglingSize > 0 || danglingCount > 0 {
 		items = append(items, analyzer.ReclaimableItem{
 			ID:          "dangling_images",
 			Name:        "Безымянные слои (Dangling Images)",
@@ -73,7 +94,7 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 		})
 	}
 
-	if unusedImagesSize > 0 {
+	if unusedImagesSize > 0 || unusedImagesCount > 0 {
 		items = append(items, analyzer.ReclaimableItem{
 			ID:          "unused_images",
 			Name:        "Неиспользуемые образы (Unused Tagged Images)",
@@ -84,12 +105,17 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 		})
 	}
 
-	// 3. Stopped Containers
+	// 3. Containers (total RW layer space + stopped containers)
 	var stoppedContainersSize int64
 	var stoppedContainersCount int
 	for _, c := range du.Containers {
+		if c.SizeRw > 0 {
+			totalSpace += c.SizeRw
+		}
 		if c.State != "running" {
-			stoppedContainersSize += c.SizeRw
+			if c.SizeRw > 0 {
+				stoppedContainersSize += c.SizeRw
+			}
 			stoppedContainersCount++
 		}
 	}
@@ -109,9 +135,13 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 	var unusedVolumesCount int
 	for _, v := range du.Volumes {
 		if v.UsageData != nil {
-			totalSpace += v.UsageData.Size
+			if v.UsageData.Size > 0 {
+				totalSpace += v.UsageData.Size
+			}
 			if v.UsageData.RefCount == 0 {
-				unusedVolumesSize += v.UsageData.Size
+				if v.UsageData.Size > 0 {
+					unusedVolumesSize += v.UsageData.Size
+				}
 				unusedVolumesCount++
 			}
 		}
@@ -127,5 +157,5 @@ func (s *DockerService) AuditDiskSpace(ctx context.Context) (analyzer.DiskAuditS
 		})
 	}
 
-	return analyzer.CalculateDiskSummary(items, totalSpace), nil
+	return analyzer.CalculateDiskSummary(items, totalSpace)
 }

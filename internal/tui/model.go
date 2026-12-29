@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"dockertrim/internal/analyzer"
@@ -19,22 +20,37 @@ import (
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
+const (
+	diskRefreshInterval = 30 * time.Second
+	maxActionWorkers    = 4
+)
+
 // Messages
 type tickMsg time.Time
+
 type dataLoadedMsg struct {
-	containers []analyzer.ContainerMetrics
-	disk       analyzer.DiskAuditSummary
-	hostTotal  uint64
-	hostUsed   uint64
-	err        error
+	containers   []analyzer.ContainerMetrics
+	disk         analyzer.DiskAuditSummary
+	diskIncluded bool
+	hostTotal    uint64
+	hostUsed     uint64
+	err          error
 }
 
 type actionDoneMsg struct {
-	message    string
-	isError    bool
-	showModal  bool
-	modalTitle string
-	modalText  string
+	actionType  string
+	message     string
+	isError     bool
+	showModal   bool
+	modalTitle  string
+	modalText   string
+	refreshDisk bool
+	demoTarget  []string
+}
+
+type viewerLoadedMsg struct {
+	title string
+	text  string
 }
 
 // Model is the main Bubble Tea state.
@@ -59,9 +75,13 @@ type Model struct {
 	height             int
 	quitting           bool
 	isDemo             bool
+	demoInitialized    bool
 	spinner            spinner.Model
 	isProcessing       bool
+	processingTitle    string
 	processingMsg      string
+	isLoadingData      bool
+	lastDiskAudit      time.Time
 }
 
 // NewModel creates a new TUI model instance.
@@ -91,16 +111,20 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-// Init starts the periodic ticker and loads initial data.
+// Init starts the periodic ticker and loads initial data (including disk audit).
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.loadDataCmd(), tickCmd())
+	return tea.Batch(m.loadDataCmd(true), tickCmd())
 }
 
-func (m Model) loadDataCmd() tea.Cmd {
+func (m Model) loadDataCmd(includeDisk bool) tea.Cmd {
+	isDemo := m.isDemo
+	svc := m.dockerSvc
+	idleCfg := m.idleCfg
+	oomCfg := m.oomCfg
+
 	return func() tea.Msg {
 		var hostTotal, hostUsed uint64
-		v, err := mem.VirtualMemory()
-		if err == nil {
+		if v, err := mem.VirtualMemory(); err == nil {
 			hostTotal = v.Total
 			hostUsed = v.Used
 		} else {
@@ -108,41 +132,110 @@ func (m Model) loadDataCmd() tea.Cmd {
 			hostUsed = 8 * 1024 * 1024 * 1024
 		}
 
-		if m.isDemo || m.dockerSvc == nil {
-			containers, disk := docker.GenerateMockData(m.idleCfg, m.oomCfg, hostTotal)
+		if isDemo || svc == nil {
+			containers, disk := docker.GenerateMockData(idleCfg, oomCfg, hostTotal)
 			return dataLoadedMsg{
-				containers: containers,
-				disk:       disk,
-				hostTotal:  hostTotal,
-				hostUsed:   hostUsed,
+				containers:   containers,
+				disk:         disk,
+				diskIncluded: true,
+				hostTotal:    hostTotal,
+				hostUsed:     hostUsed,
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		timeout := 6 * time.Second
+		if includeDisk {
+			timeout = 12 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
-		containers, err := m.dockerSvc.ListContainers(ctx)
+		containers, err := svc.ListContainers(ctx)
 		if err != nil {
 			return dataLoadedMsg{err: err}
 		}
 
-		containers = m.dockerSvc.EnrichContainerMetrics(ctx, containers, hostTotal)
+		containers = svc.EnrichContainerMetrics(ctx, containers, hostTotal)
 		now := time.Now()
 		for i := range containers {
-			analyzer.AnalyzeIdle(&containers[i], m.idleCfg, now)
-			analyzer.AnalyzeMemory(&containers[i], hostTotal, m.oomCfg)
+			analyzer.AnalyzeIdle(&containers[i], idleCfg, now)
+			analyzer.AnalyzeMemory(&containers[i], hostTotal, oomCfg)
 		}
 
-		disk, err := m.dockerSvc.AuditDiskSpace(ctx)
+		if !includeDisk {
+			return dataLoadedMsg{
+				containers:   containers,
+				diskIncluded: false,
+				hostTotal:    hostTotal,
+				hostUsed:     hostUsed,
+			}
+		}
+
+		disk, err := svc.AuditDiskSpace(ctx)
 		if err != nil {
-			return dataLoadedMsg{containers: containers, hostTotal: hostTotal, hostUsed: hostUsed, err: err}
+			return dataLoadedMsg{
+				containers:   containers,
+				diskIncluded: false,
+				hostTotal:    hostTotal,
+				hostUsed:     hostUsed,
+				err:          err,
+			}
 		}
 
 		return dataLoadedMsg{
-			containers: containers,
-			disk:       disk,
-			hostTotal:  hostTotal,
-			hostUsed:   hostUsed,
+			containers:   containers,
+			disk:         disk,
+			diskIncluded: true,
+			hostTotal:    hostTotal,
+			hostUsed:     hostUsed,
+		}
+	}
+}
+
+func (m Model) loadLogsCmd(c analyzer.ContainerMetrics) tea.Cmd {
+	isDemo := m.isDemo
+	svc := m.dockerSvc
+	return func() tea.Msg {
+		var logs string
+		if isDemo || svc == nil {
+			logs = docker.GenerateMockLogs(c.Name)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var err error
+			logs, err = svc.FetchContainerLogs(ctx, c.ID, 100)
+			if err != nil {
+				logs = "Ошибка чтения логов: " + err.Error()
+			}
+		}
+		return viewerLoadedMsg{
+			title: "Последние логи: " + c.Name,
+			text:  logs,
+		}
+	}
+}
+
+func (m Model) loadInspectCmd(c analyzer.ContainerMetrics) tea.Cmd {
+	isDemo := m.isDemo
+	svc := m.dockerSvc
+	return func() tea.Msg {
+		var detailsText string
+		if isDemo || svc == nil {
+			d := docker.GenerateMockInspect(c)
+			detailsText = formatInspectDetails(d)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			d, err := svc.InspectContainerDetails(ctx, c.ID)
+			if err != nil {
+				detailsText = "Ошибка инспекции: " + err.Error()
+			} else {
+				detailsText = formatInspectDetails(d)
+			}
+		}
+		return viewerLoadedMsg{
+			title: "Инспекция контейнера: " + c.Name,
+			text:  detailsText,
 		}
 	}
 }
@@ -156,8 +249,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if !m.modal.Active && !m.isProcessing {
-			return m, tea.Batch(m.loadDataCmd(), tickCmd())
+		if !m.modal.Active && !m.isProcessing && !m.isLoadingData {
+			if m.isDemo && m.demoInitialized {
+				// Keep interactive demo mutations intact between ticks
+				return m, tickCmd()
+			}
+			m.isLoadingData = true
+			needDisk := m.lastDiskAudit.IsZero() || (m.currentTab == TabDisk && time.Since(m.lastDiskAudit) >= diskRefreshInterval)
+			return m, tea.Batch(m.loadDataCmd(needDisk), tickCmd())
 		}
 		return m, tickCmd()
 
@@ -169,18 +268,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case viewerLoadedMsg:
+		m.isProcessing = false
+		m.modal = ModalState{
+			Active:     true,
+			IsViewer:   true,
+			Title:      msg.title,
+			ViewText:   msg.text,
+			ViewScroll: 0,
+		}
+		return m, nil
+
 	case dataLoadedMsg:
+		m.isLoadingData = false
 		if msg.err != nil {
 			m.toastMessage = "Ошибка подключения к Docker: " + msg.err.Error()
 			m.toastIsError = true
-		} else {
-			m.containers = msg.containers
-			m.hostTotalRAM = msg.hostTotal
-			m.hostUsedRAM = msg.hostUsed
+			// Still apply containers if they were fetched before a disk audit error
+			if len(msg.containers) > 0 {
+				m.applyLoadedContainers(msg.containers, msg.hostTotal, msg.hostUsed)
+			}
+			return m, nil
+		}
 
+		if m.isDemo {
+			m.demoInitialized = true
+		}
+
+		m.applyLoadedContainers(msg.containers, msg.hostTotal, msg.hostUsed)
+
+		if msg.diskIncluded {
+			m.lastDiskAudit = time.Now()
 			// Preserve existing selected state for disk items
 			if len(m.diskSummary.Items) > 0 {
-				oldSelected := make(map[string]bool)
+				oldSelected := make(map[string]bool, len(m.diskSummary.Items))
 				for _, it := range m.diskSummary.Items {
 					oldSelected[it.ID] = it.Selected
 				}
@@ -191,37 +312,48 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.diskSummary = msg.disk
-			m.sortContainers()
-
-			// Adjust cursors
-			if m.containersCursor >= len(m.containers) && len(m.containers) > 0 {
-				m.containersCursor = len(m.containers) - 1
-			}
 			if m.diskCursor >= len(m.diskSummary.Items) && len(m.diskSummary.Items) > 0 {
 				m.diskCursor = len(m.diskSummary.Items) - 1
 			}
+			if len(m.diskSummary.Items) == 0 {
+				m.diskCursor = 0
+			}
 		}
+
 		return m, nil
 
 	case actionDoneMsg:
 		m.isProcessing = false
 		m.toastMessage = msg.message
 		m.toastIsError = msg.isError
+
+		if m.isDemo {
+			m.applyDemoMutation(msg.actionType, msg.demoTarget)
+		}
+
 		if msg.showModal {
 			m.modal = ModalState{
-				Active:   true,
-				IsViewer: true,
-				Title:    msg.modalTitle,
-				ViewText: msg.modalText,
+				Active:     true,
+				IsViewer:   true,
+				Title:      msg.modalTitle,
+				ViewText:   msg.modalText,
+				ViewScroll: 0,
 			}
 		} else {
 			m.modal.Active = false
 		}
-		// Clear selection if action succeeded
-		if !msg.isError && m.modal.ActionType != "prune" {
+
+		// Clear container selection only for non-prune container actions that succeeded
+		if !msg.isError && msg.actionType != "prune" {
 			m.selectedContainers = make(map[string]bool)
 		}
-		return m, m.loadDataCmd()
+
+		if m.isDemo {
+			return m, nil
+		}
+
+		m.isLoadingData = true
+		return m, m.loadDataCmd(msg.refreshDisk)
 
 	case tea.KeyMsg:
 		// If an operation is currently processing, ignore all keys except quit
@@ -236,8 +368,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Modal Key Handling
 		if m.modal.Active {
 			if m.modal.IsViewer {
-				// Any cancel/confirm key closes the viewer
+				lines := strings.Split(m.modal.ViewText, "\n")
+				maxVisible := max(6, m.height-14)
+				maxScroll := max(0, len(lines)-maxVisible)
+
 				switch {
+				case key.Matches(msg, m.keys.Up):
+					if m.modal.ViewScroll > 0 {
+						m.modal.ViewScroll--
+					}
+					return m, nil
+				case key.Matches(msg, m.keys.Down):
+					if m.modal.ViewScroll < maxScroll {
+						m.modal.ViewScroll++
+					}
+					return m, nil
+				case msg.String() == "pgup":
+					m.modal.ViewScroll = max(0, m.modal.ViewScroll-maxVisible)
+					return m, nil
+				case msg.String() == "pgdown":
+					m.modal.ViewScroll = min(maxScroll, m.modal.ViewScroll+maxVisible)
+					return m, nil
 				case key.Matches(msg, m.keys.Cancel), key.Matches(msg, m.keys.Confirm), key.Matches(msg, m.keys.Quit), key.Matches(msg, m.keys.Select):
 					m.modal.Active = false
 					return m, nil
@@ -248,10 +399,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			switch {
 			case key.Matches(msg, m.keys.Confirm):
+				// Enforce double confirmation for dangerous volume prune
+				if m.modal.IsDangerous && m.modal.ActionType == "prune" && m.modal.ConfirmStep < 2 {
+					m.modal.ConfirmStep = 2
+					return m, nil
+				}
+
 				m.isProcessing = true
 				if m.modal.ActionType == "prune" {
+					m.processingTitle = "🧹  ВЫПОЛНЯЕТСЯ ОЧИСТКА DOCKER..."
 					m.processingMsg = "Очистка кэша сборок и неиспользуемых слоев Docker..."
 				} else {
+					m.processingTitle = "⚙️  УПРАВЛЕНИЕ КОНТЕЙНЕРАМИ..."
 					m.processingMsg = "Выполняется действие над выбранными контейнерами..."
 				}
 				return m, tea.Batch(m.executeModalActionCmd(), m.spinner.Tick)
@@ -272,9 +431,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Tab):
 			if m.currentTab == TabContainers {
 				m.currentTab = TabDisk
-			} else {
-				m.currentTab = TabContainers
+				return m.maybeRefreshDiskOnTabSwitch()
 			}
+			m.currentTab = TabContainers
 			return m, nil
 
 		case key.Matches(msg, m.keys.Tab1):
@@ -283,30 +442,143 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case key.Matches(msg, m.keys.Tab2):
 			m.currentTab = TabDisk
-			return m, nil
+			return m.maybeRefreshDiskOnTabSwitch()
 
 		case key.Matches(msg, m.keys.Refresh):
 			m.toastMessage = "Обновление данных..."
 			m.toastIsError = false
-			return m, m.loadDataCmd()
+			m.isLoadingData = true
+			return m, m.loadDataCmd(true)
 		}
 
 		// Tab-Specific Key Handling
 		if m.currentTab == TabContainers {
 			return m.handleContainersKeys(msg)
-		} else {
-			return m.handleDiskKeys(msg)
 		}
+		return m.handleDiskKeys(msg)
 	}
 
 	return m, nil
+}
+
+func (m Model) maybeRefreshDiskOnTabSwitch() (tea.Model, tea.Cmd) {
+	if !m.isDemo && !m.isLoadingData && (m.lastDiskAudit.IsZero() || time.Since(m.lastDiskAudit) >= diskRefreshInterval) {
+		m.isLoadingData = true
+		return m, m.loadDataCmd(true)
+	}
+	return m, nil
+}
+
+func (m *Model) applyLoadedContainers(containers []analyzer.ContainerMetrics, hostTotal, hostUsed uint64) {
+	m.containers = containers
+	m.hostTotalRAM = hostTotal
+	m.hostUsedRAM = hostUsed
+	m.sortContainers()
+
+	// Prune stale IDs from selectedContainers
+	existing := make(map[string]struct{}, len(m.containers))
+	for _, c := range m.containers {
+		existing[c.ID] = struct{}{}
+	}
+	for id := range m.selectedContainers {
+		if _, ok := existing[id]; !ok {
+			delete(m.selectedContainers, id)
+		}
+	}
+
+	// Adjust cursor safely
+	if len(m.containers) == 0 {
+		m.containersCursor = 0
+	} else if m.containersCursor >= len(m.containers) {
+		m.containersCursor = len(m.containers) - 1
+	}
+}
+
+func (m *Model) applyDemoMutation(actionType string, targetIDs []string) {
+	targetSet := make(map[string]bool, len(targetIDs))
+	for _, id := range targetIDs {
+		targetSet[id] = true
+	}
+
+	switch actionType {
+	case "stop":
+		for i := range m.containers {
+			if targetSet[m.containers[i].ID] {
+				m.containers[i].Status = "exited"
+				m.containers[i].State = "Exited (0) just now"
+				m.containers[i].CPUPercent = 0
+				m.containers[i].MemoryUsage = 0
+				m.containers[i].IsIdle = false
+				m.containers[i].IsOOMCritical = false
+				m.containers[i].IsOOMWarning = false
+				m.containers[i].IsHostRAMAlert = false
+			}
+		}
+	case "pause":
+		for i := range m.containers {
+			if targetSet[m.containers[i].ID] {
+				if m.containers[i].Status == "paused" {
+					m.containers[i].Status = "running"
+					m.containers[i].State = "Up (resumed)"
+				} else if m.containers[i].Status == "running" {
+					m.containers[i].Status = "paused"
+					m.containers[i].State = "Up (Paused)"
+					m.containers[i].CPUPercent = 0
+					m.containers[i].IsIdle = false
+				}
+			}
+		}
+	case "restart":
+		for i := range m.containers {
+			if targetSet[m.containers[i].ID] {
+				m.containers[i].Status = "running"
+				m.containers[i].State = "Up 1 second"
+				m.containers[i].StartedAt = time.Now()
+				m.containers[i].IsIdle = false
+			}
+		}
+	case "remove":
+		kept := make([]analyzer.ContainerMetrics, 0, len(m.containers))
+		for _, c := range m.containers {
+			if !targetSet[c.ID] {
+				kept = append(kept, c)
+			}
+		}
+		m.containers = kept
+		if m.containersCursor >= len(m.containers) && len(m.containers) > 0 {
+			m.containersCursor = len(m.containers) - 1
+		}
+		if len(m.containers) == 0 {
+			m.containersCursor = 0
+		}
+	case "prune":
+		kept := make([]analyzer.ReclaimableItem, 0, len(m.diskSummary.Items))
+		var reclaimed int64
+		for _, it := range m.diskSummary.Items {
+			if targetSet[it.ID] {
+				reclaimed += it.Size
+			} else {
+				kept = append(kept, it)
+			}
+		}
+		newTotal := m.diskSummary.TotalDockerSpace - reclaimed
+		if newTotal < 0 {
+			newTotal = 0
+		}
+		m.diskSummary = analyzer.CalculateDiskSummary(kept, newTotal)
+		if m.diskCursor >= len(m.diskSummary.Items) && len(m.diskSummary.Items) > 0 {
+			m.diskCursor = len(m.diskSummary.Items) - 1
+		}
+		if len(m.diskSummary.Items) == 0 {
+			m.diskCursor = 0
+		}
+	}
 }
 
 func (m *Model) sortContainers() {
 	switch m.sortBy {
 	case "mem":
 		sort.SliceStable(m.containers, func(i, j int) bool {
-			// Sort by project first for grouping, then by RAM desc
 			if m.containers[i].Project != m.containers[j].Project {
 				return m.containers[i].Project < m.containers[j].Project
 			}
@@ -344,17 +616,18 @@ func (m Model) handleContainersKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case key.Matches(msg, m.keys.Select):
-		if len(m.containers) > 0 {
+		if len(m.containers) > 0 && m.containersCursor < len(m.containers) {
 			id := m.containers[m.containersCursor].ID
-			m.selectedContainers[id] = !m.selectedContainers[id]
-			if !m.selectedContainers[id] {
+			if m.selectedContainers[id] {
 				delete(m.selectedContainers, id)
+			} else {
+				m.selectedContainers[id] = true
 			}
 		}
 		return m, nil
 
 	case key.Matches(msg, m.keys.SelectAll):
-		if len(m.selectedContainers) == len(m.containers) {
+		if len(m.containers) > 0 && len(m.selectedContainers) == len(m.containers) {
 			m.selectedContainers = make(map[string]bool)
 		} else {
 			for _, c := range m.containers {
@@ -392,59 +665,27 @@ func (m Model) handleContainersKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case key.Matches(msg, m.keys.CleanDisk):
 		m.currentTab = TabDisk
-		return m, nil
+		return m.maybeRefreshDiskOnTabSwitch()
 
 	case key.Matches(msg, m.keys.Logs):
 		if len(m.containers) == 0 || m.containersCursor >= len(m.containers) {
 			return m, nil
 		}
 		c := m.containers[m.containersCursor]
-		var logs string
-		if m.isDemo || m.dockerSvc == nil {
-			logs = docker.GenerateMockLogs(c.Name)
-		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			var err error
-			logs, err = m.dockerSvc.FetchContainerLogs(ctx, c.ID, 40)
-			if err != nil {
-				logs = "Ошибка чтения логов: " + err.Error()
-			}
-		}
-		m.modal = ModalState{
-			Active:   true,
-			IsViewer: true,
-			Title:    "Последние логи: " + c.Name,
-			ViewText: logs,
-		}
-		return m, nil
+		m.isProcessing = true
+		m.processingTitle = "📋  ЗАГРУЗКА ЛОГОВ КОНТЕЙНЕРА..."
+		m.processingMsg = fmt.Sprintf("Получение последних логов для %s...", c.Name)
+		return m, tea.Batch(m.loadLogsCmd(c), m.spinner.Tick)
 
 	case key.Matches(msg, m.keys.Inspect):
 		if len(m.containers) == 0 || m.containersCursor >= len(m.containers) {
 			return m, nil
 		}
 		c := m.containers[m.containersCursor]
-		var detailsText string
-		if m.isDemo || m.dockerSvc == nil {
-			d := docker.GenerateMockInspect(c)
-			detailsText = formatInspectDetails(d)
-		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			d, err := m.dockerSvc.InspectContainerDetails(ctx, c.ID)
-			if err != nil {
-				detailsText = "Ошибка инспекции: " + err.Error()
-			} else {
-				detailsText = formatInspectDetails(d)
-			}
-		}
-		m.modal = ModalState{
-			Active:   true,
-			IsViewer: true,
-			Title:    "Инспекция контейнера: " + c.Name,
-			ViewText: detailsText,
-		}
-		return m, nil
+		m.isProcessing = true
+		m.processingTitle = "🔍  ИНСПЕКЦИЯ КОНТЕЙНЕРА..."
+		m.processingMsg = fmt.Sprintf("Чтение конфигурации контейнера %s...", c.Name)
+		return m, tea.Batch(m.loadInspectCmd(c), m.spinner.Tick)
 	}
 
 	return m, nil
@@ -466,6 +707,7 @@ func (m Model) promptContainerAction(actionType, title string, dangerous bool) (
 		TargetIDs:   targetIDs,
 		TargetNames: targetNames,
 		IsDangerous: dangerous,
+		ConfirmStep: 1,
 	}
 	return m, nil
 }
@@ -505,13 +747,12 @@ func (m Model) handleDiskKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case key.Matches(msg, m.keys.Select):
-		if len(m.diskSummary.Items) > 0 {
+		if len(m.diskSummary.Items) > 0 && m.diskCursor < len(m.diskSummary.Items) {
 			m.diskSummary.Items[m.diskCursor].Selected = !m.diskSummary.Items[m.diskCursor].Selected
 		}
 		return m, nil
 
 	case key.Matches(msg, m.keys.Confirm):
-		// Enter triggers prune confirmation modal
 		var targetIDs, targetNames []string
 		hasVolumes := false
 		var totalBytes int64
@@ -519,8 +760,10 @@ func (m Model) handleDiskKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		for _, it := range m.diskSummary.Items {
 			if it.Selected {
 				targetIDs = append(targetIDs, it.ID)
-				targetNames = append(targetNames, fmt.Sprintf("%s (%s)", it.Name, cli.FormatBytes(uint64(it.Size))))
-				totalBytes += it.Size
+				targetNames = append(targetNames, fmt.Sprintf("%s (%s)", it.Name, cli.FormatBytesSigned(it.Size)))
+				if it.Size > 0 {
+					totalBytes += it.Size
+				}
 				if it.Risk == analyzer.RiskDangerous {
 					hasVolumes = true
 				}
@@ -533,10 +776,10 @@ func (m Model) handleDiskKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		title := fmt.Sprintf("Очистить выбранные категории и освободить ~%s?", cli.FormatBytes(uint64(totalBytes)))
+		title := fmt.Sprintf("Очистить выбранные категории и освободить ~%s?", cli.FormatBytesSigned(totalBytes))
 		msgText := "Выбранные элементы будут удалены из кэша/хранилища Docker:"
 		if hasVolumes {
-			msgText += "\n⚠️ ВНИМАНИЕ: Выбран пункт с ТОМАМИ (Volumes). Убедитесь, что там нет нужных БД!"
+			msgText += "\n⚠️ ВНИМАНИЕ: Выбран пункт с ТОМАМИ (Volumes). Потребуется двойное подтверждение!"
 		}
 
 		m.modal = ModalState{
@@ -547,6 +790,7 @@ func (m Model) handleDiskKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			TargetIDs:   targetIDs,
 			TargetNames: targetNames,
 			IsDangerous: hasVolumes,
+			ConfirmStep: 1,
 		}
 		return m, nil
 	}
@@ -554,72 +798,132 @@ func (m Model) handleDiskKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func runBatchContainerAction(ctx context.Context, ids []string, fn func(context.Context, string) error) (int, int) {
+	sem := make(chan struct{}, maxActionWorkers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	successCount := 0
+	errCount := 0
+
+	for _, id := range ids {
+		wg.Add(1)
+		go func(cid string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			err := fn(ctx, cid)
+			mu.Lock()
+			if err == nil {
+				successCount++
+			} else {
+				errCount++
+			}
+			mu.Unlock()
+		}(id)
+	}
+	wg.Wait()
+	return successCount, errCount
+}
+
 func (m Model) executeModalActionCmd() tea.Cmd {
 	modal := m.modal
 	isDemo := m.isDemo
+	svc := m.dockerSvc
+	diskItems := append([]analyzer.ReclaimableItem(nil), m.diskSummary.Items...)
+
 	return func() tea.Msg {
 		if isDemo {
-			time.Sleep(1200 * time.Millisecond) // realistic animated delay
+			time.Sleep(600 * time.Millisecond)
 			switch modal.ActionType {
 			case "stop":
-				return actionDoneMsg{message: fmt.Sprintf("[DEMO] Остановлено контейнеров: %d", len(modal.TargetIDs))}
-			case "pause":
-				return actionDoneMsg{message: fmt.Sprintf("[DEMO] Поставлено на паузу контейнеров: %d", len(modal.TargetIDs))}
-			case "restart":
-				return actionDoneMsg{message: fmt.Sprintf("[DEMO] Перезапущено контейнеров: %d", len(modal.TargetIDs))}
-			case "remove":
-				return actionDoneMsg{message: fmt.Sprintf("[DEMO] Удалено контейнеров: %d", len(modal.TargetIDs))}
-			case "prune":
 				return actionDoneMsg{
-					message:    "[DEMO] Очистка успешно завершена: освобождено 11.7 GB",
+					actionType: "stop",
+					message:    fmt.Sprintf("[DEMO] Остановлено контейнеров: %d", len(modal.TargetIDs)),
+					demoTarget: modal.TargetIDs,
+				}
+			case "pause":
+				return actionDoneMsg{
+					actionType: "pause",
+					message:    fmt.Sprintf("[DEMO] Изменен статус паузы для контейнеров: %d", len(modal.TargetIDs)),
+					demoTarget: modal.TargetIDs,
+				}
+			case "restart":
+				return actionDoneMsg{
+					actionType: "restart",
+					message:    fmt.Sprintf("[DEMO] Перезапущено контейнеров: %d", len(modal.TargetIDs)),
+					demoTarget: modal.TargetIDs,
+				}
+			case "remove":
+				return actionDoneMsg{
+					actionType: "remove",
+					message:    fmt.Sprintf("[DEMO] Удалено контейнеров: %d", len(modal.TargetIDs)),
+					demoTarget: modal.TargetIDs,
+				}
+			case "prune":
+				targetSet := make(map[string]bool, len(modal.TargetIDs))
+				for _, id := range modal.TargetIDs {
+					targetSet[id] = true
+				}
+				var totalReclaimed int64
+				var details []string
+				for _, it := range diskItems {
+					if targetSet[it.ID] {
+						totalReclaimed += it.Size
+						details = append(details, fmt.Sprintf("✅ %-35s Освобождено: %s", it.Name, cli.FormatBytesSigned(it.Size)))
+					}
+				}
+				body := strings.Join(details, "\n") +
+					fmt.Sprintf("\n\n🎉 Всего фактически освобождено: %s\nЛог операций: %s", cli.FormatBytesSigned(totalReclaimed), logger.GetLogPath())
+				return actionDoneMsg{
+					actionType: "prune",
+					message:    fmt.Sprintf("[DEMO] Очистка завершена: освобождено %s", cli.FormatBytesSigned(totalReclaimed)),
 					showModal:  true,
 					modalTitle: "[ДЕМО] Отчет о результатах очистки диска",
-					modalText:  "✅ Docker Build Cache: освобождено 8.7 GB (48 кэш-слоев)\n✅ Dangling Images: освобождено 2.3 GB (14 слоев)\n✅ Stopped Containers: освобождено 680.0 MB (5 контейнеров)\n\n🎉 Всего фактически освобождено: 11.7 GB\nЛог операций: dockertrim.log",
+					modalText:  body,
+					demoTarget: modal.TargetIDs,
 				}
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 
 		switch modal.ActionType {
 		case "stop":
-			successCount := 0
-			for _, id := range modal.TargetIDs {
-				if err := m.dockerSvc.StopContainer(ctx, id); err == nil {
-					successCount++
-				}
-			}
+			okCount, errCount := runBatchContainerAction(ctx, modal.TargetIDs, svc.StopContainer)
 			return actionDoneMsg{
-				message: fmt.Sprintf("Остановлено контейнеров: %d из %d", successCount, len(modal.TargetIDs)),
-				isError: successCount == 0 && len(modal.TargetIDs) > 0,
+				actionType:  "stop",
+				message:     formatBatchResult("Остановлено контейнеров", okCount, len(modal.TargetIDs), errCount),
+				isError:     okCount == 0 && len(modal.TargetIDs) > 0,
+				refreshDisk: false,
 			}
 
 		case "pause":
-			for _, id := range modal.TargetIDs {
-				_ = m.dockerSvc.PauseContainer(ctx, id)
-			}
+			okCount, errCount := runBatchContainerAction(ctx, modal.TargetIDs, svc.PauseContainer)
 			return actionDoneMsg{
-				message: fmt.Sprintf("Команда паузы выполнена для %d контейнеров", len(modal.TargetIDs)),
+				actionType:  "pause",
+				message:     formatBatchResult("Пауза/возобновление выполнено для", okCount, len(modal.TargetIDs), errCount),
+				isError:     okCount == 0 && len(modal.TargetIDs) > 0,
+				refreshDisk: false,
 			}
 
 		case "restart":
-			for _, id := range modal.TargetIDs {
-				_ = m.dockerSvc.RestartContainer(ctx, id)
-			}
+			okCount, errCount := runBatchContainerAction(ctx, modal.TargetIDs, svc.RestartContainer)
 			return actionDoneMsg{
-				message: fmt.Sprintf("Перезапущено контейнеров: %d", len(modal.TargetIDs)),
+				actionType:  "restart",
+				message:     formatBatchResult("Перезапущено контейнеров", okCount, len(modal.TargetIDs), errCount),
+				isError:     okCount == 0 && len(modal.TargetIDs) > 0,
+				refreshDisk: false,
 			}
 
 		case "remove":
-			removed := 0
-			for _, id := range modal.TargetIDs {
-				if err := m.dockerSvc.RemoveContainer(ctx, id); err == nil {
-					removed++
-				}
-			}
+			okCount, errCount := runBatchContainerAction(ctx, modal.TargetIDs, svc.RemoveContainer)
 			return actionDoneMsg{
-				message: fmt.Sprintf("Удалено контейнеров: %d", removed),
+				actionType:  "remove",
+				message:     formatBatchResult("Удалено контейнеров", okCount, len(modal.TargetIDs), errCount),
+				isError:     okCount == 0 && len(modal.TargetIDs) > 0,
+				refreshDisk: true,
 			}
 
 		case "prune":
@@ -629,7 +933,7 @@ func (m Model) executeModalActionCmd() tea.Cmd {
 
 			for _, catID := range modal.TargetIDs {
 				logger.Info("User confirmed prune for category: %s", catID)
-				report, err := m.dockerSvc.PruneCategory(ctx, catID)
+				report, err := svc.PruneCategory(ctx, catID)
 				if err == nil {
 					totalReclaimed += report.SpaceReclaimed
 					details = append(details, fmt.Sprintf("✅ %-25s Освобождено: %s (удалено объектов: %d)",
@@ -652,16 +956,25 @@ func (m Model) executeModalActionCmd() tea.Cmd {
 			}
 
 			return actionDoneMsg{
-				message:    msgText,
-				isError:    errCount > 0 && totalReclaimed == 0,
-				showModal:  true,
-				modalTitle: "Отчет о результатах очистки диска",
-				modalText:  modalBody,
+				actionType:  "prune",
+				message:     msgText,
+				isError:     errCount > 0 && totalReclaimed == 0,
+				showModal:   true,
+				modalTitle:  "Отчет о результатах очистки диска",
+				modalText:   modalBody,
+				refreshDisk: true,
 			}
 		}
 
-		return actionDoneMsg{message: "Действие выполнено"}
+		return actionDoneMsg{actionType: modal.ActionType, message: "Действие выполнено"}
 	}
+}
+
+func formatBatchResult(prefix string, okCount, total, errCount int) string {
+	if errCount == 0 {
+		return fmt.Sprintf("%s: %d из %d", prefix, okCount, total)
+	}
+	return fmt.Sprintf("%s: %d из %d (ошибок: %d, см. dockertrim.log)", prefix, okCount, total, errCount)
 }
 
 // View renders the complete UI screen.
@@ -684,6 +997,7 @@ func (m Model) View() string {
 			m.hostUsedRAM,
 			m.sortBy,
 			m.width,
+			m.height,
 		)
 	} else {
 		content = RenderDiskView(
@@ -705,10 +1019,10 @@ func (m Model) View() string {
 
 	// 4. Modal or Processing Overlay
 	if m.isProcessing {
-		procOverlay := RenderProcessingModal(m.spinner.View(), m.processingMsg, m.width)
+		procOverlay := RenderProcessingModal(m.spinner.View(), m.processingTitle, m.processingMsg, m.width)
 		content = lipgloss.JoinVertical(lipgloss.Center, content, "\n", procOverlay)
 	} else if m.modal.Active {
-		modalOverlay := RenderModal(m.modal, m.width)
+		modalOverlay := RenderModal(m.modal, m.width, m.height)
 		content = lipgloss.JoinVertical(lipgloss.Center, content, "\n", modalOverlay)
 	}
 
@@ -721,19 +1035,21 @@ func (m Model) View() string {
 			selInfo = fmt.Sprintf(" | Выбрано: %d", selCount)
 		}
 		footerText = fmt.Sprintf(
-			"Навигация: %s %s │ Выбор: %s %s%s │ Действия: %s %s %s %s │ Сортировка: %s %s %s │ %s",
+			"Навигация: %s %s │ Выбор: %s %s%s │ Действия: %s %s %s %s │ Просмотр: %s %s │ Сорт: %s %s %s │ %s %s",
 			KeyStyle.Render("↑/↓/j/k"), KeyStyle.Render("Tab"),
 			KeyStyle.Render("Space/v"), KeyStyle.Render("a(все)"), selInfo,
 			KeyStyle.Render("s(stop)"), KeyStyle.Render("p(pause)"), KeyStyle.Render("r(restart)"), KeyStyle.Render("x(remove)"),
+			KeyStyle.Render("l(логи)"), KeyStyle.Render("i(инфо)"),
 			KeyStyle.Render("m(RAM)"), KeyStyle.Render("u(CPU)"), KeyStyle.Render("n(Имя)"),
-			KeyStyle.Render("q(выход)"),
+			KeyStyle.Render("R(обн)"), KeyStyle.Render("q(выход)"),
 		)
 	} else {
 		footerText = fmt.Sprintf(
-			"Навигация: %s %s │ Чекбокс: %s │ Очистка: %s │ %s",
+			"Навигация: %s %s │ Чекбокс: %s │ Очистка: %s │ %s %s",
 			KeyStyle.Render("↑/↓"), KeyStyle.Render("Tab"),
 			KeyStyle.Render("Space"),
 			KeyStyle.Render("Enter(начать prune)"),
+			KeyStyle.Render("R(обн)"),
 			KeyStyle.Render("q(выход)"),
 		)
 	}
@@ -755,7 +1071,7 @@ func formatInspectDetails(d docker.ContainerDetails) string {
 
 	envStr := "(переменные не заданы)"
 	if len(d.Env) > 0 {
-		maxEnv := 6
+		maxEnv := 12
 		var envList []string
 		for i, e := range d.Env {
 			if i >= maxEnv {
@@ -767,6 +1083,16 @@ func formatInspectDetails(d docker.ContainerDetails) string {
 		envStr = strings.Join(envList, "\n  ")
 	}
 
+	ipStr := d.IPAddress
+	if ipStr == "" {
+		ipStr = "(не назначен)"
+	}
+
+	cmdStr := d.Command
+	if cmdStr == "" {
+		cmdStr = "(по умолчанию)"
+	}
+
 	return fmt.Sprintf(
 		"ID: %s\n"+
 			"Образ: %s\n"+
@@ -776,10 +1102,10 @@ func formatInspectDetails(d docker.ContainerDetails) string {
 			"Порты:\n  %s\n\n"+
 			"Тома (Mounts):\n  %s\n\n"+
 			"Переменные окружения (Env):\n  %s",
-		d.ID[:12],
+		docker.ShortID(d.ID),
 		d.Image,
-		d.IPAddress,
-		d.Command,
+		ipStr,
+		cmdStr,
 		d.RestartCount,
 		portsStr,
 		mountsStr,

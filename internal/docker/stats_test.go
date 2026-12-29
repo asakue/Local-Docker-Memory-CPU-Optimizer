@@ -66,4 +66,3 @@ func TestParseRawStats(t *testing.T) {
 		t.Errorf("expected net rx=1024, tx=2048, got rx=%d, tx=%d", rx, tx)
 	}
 }
-

@@ -195,4 +195,3 @@ func GenerateMockInspect(c analyzer.ContainerMetrics) ContainerDetails {
 		RestartCount: 0,
 	}
 }
-

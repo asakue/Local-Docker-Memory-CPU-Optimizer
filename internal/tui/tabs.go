@@ -3,6 +3,8 @@ package tui
 import (
 	"fmt"
 
+	"dockertrim/internal/cli"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -20,6 +22,9 @@ func RenderTabs(current ActiveTab, containersCount int, safeReclaimableBytes int
 
 	t1Text := fmt.Sprintf(" 1. КОНТЕЙНЕРЫ (%d) ", containersCount)
 	t2Text := " 2. ДИСК И ОЧИСТКА "
+	if safeReclaimableBytes > 0 {
+		t2Text = fmt.Sprintf(" 2. ДИСК И ОЧИСТКА (%s) ", cli.FormatBytesSigned(safeReclaimableBytes))
+	}
 
 	if current == TabContainers {
 		tab1 = TabActiveStyle.Render(t1Text)
@@ -32,4 +37,3 @@ func RenderTabs(current ActiveTab, containersCount int, safeReclaimableBytes int
 	title := TitleStyle.Render("⚡ DOCKERTRIM")
 	return lipgloss.JoinHorizontal(lipgloss.Top, title, "  ", tab1, " ", tab2)
 }
-
