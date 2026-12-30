@@ -31,6 +31,7 @@ type dockerAPIClient interface {
 	ContainerInspect(ctx context.Context, containerID string) (types.ContainerJSON, error)
 	ContainerStats(ctx context.Context, containerID string, stream bool) (container.StatsResponseReader, error)
 	ContainerStatsOneShot(ctx context.Context, containerID string) (container.StatsResponseReader, error)
+	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
 	ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error
 	ContainerPause(ctx context.Context, containerID string) error
 	ContainerUnpause(ctx context.Context, containerID string) error
@@ -57,12 +58,18 @@ type cpuSample struct {
 	sampledAt      time.Time
 }
 
+type netSample struct {
+	rxBytes uint64
+	txBytes uint64
+}
+
 // DockerService wraps the Docker client with high-level operations and caching.
 type DockerService struct {
 	cli            dockerAPIClient
 	mu             sync.RWMutex
 	metaCache      map[string]containerMeta
 	cpuCache       map[string]cpuSample
+	netCache       map[string]netSample
 	daemonMemTotal uint64
 }
 
@@ -71,6 +78,7 @@ func newDockerService(cli dockerAPIClient) *DockerService {
 		cli:       cli,
 		metaCache: make(map[string]containerMeta),
 		cpuCache:  make(map[string]cpuSample),
+		netCache:  make(map[string]netSample),
 	}
 
 	if cli != nil {
@@ -202,7 +210,7 @@ func (s *DockerService) DaemonMemTotal() uint64 {
 	return s.daemonMemTotal
 }
 
-// InvalidateContainer evicts cached metadata and CPU samples for a container.
+// InvalidateContainer evicts cached metadata, CPU, and network samples for a container.
 func (s *DockerService) InvalidateContainer(id string) {
 	if s == nil {
 		return
@@ -210,6 +218,7 @@ func (s *DockerService) InvalidateContainer(id string) {
 	s.mu.Lock()
 	delete(s.metaCache, id)
 	delete(s.cpuCache, id)
+	delete(s.netCache, id)
 	s.mu.Unlock()
 }
 

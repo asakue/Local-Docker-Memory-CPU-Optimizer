@@ -8,6 +8,7 @@ var (
 	ColorSafe       = lipgloss.Color("#00FF87")
 	ColorWarning    = lipgloss.Color("#FFAF00")
 	ColorDanger     = lipgloss.Color("#FF4136")
+	ColorLeak       = lipgloss.Color("#D700AF")
 	ColorMuted      = lipgloss.Color("#626262")
 	ColorBackground = lipgloss.Color("#1A1B26")
 
@@ -52,6 +53,12 @@ var (
 			Bold(true).
 			Foreground(lipgloss.Color("#FFFFFF")).
 			Background(ColorDanger).
+			Padding(0, 1)
+
+	BadgeLeak = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("#FFFFFF")).
+			Background(ColorLeak).
 			Padding(0, 1)
 
 	BadgeNoLimit = lipgloss.NewStyle().

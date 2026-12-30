@@ -12,7 +12,7 @@ type ModalState struct {
 	Active      bool
 	Title       string
 	Message     string
-	ActionType  string   // "stop", "pause", "restart", "remove", "prune", "logs", "inspect"
+	ActionType  string   // "start", "stop", "pause", "restart", "remove", "prune", "logs", "inspect"
 	TargetIDs   []string // container IDs or category IDs
 	TargetNames []string // container names or category names
 	IsDangerous bool
@@ -22,7 +22,7 @@ type ModalState struct {
 	ViewScroll  int
 }
 
-// RenderModal renders a centered popup dialog clamped to terminal dimensions.
+// RenderModal renders a full-screen centered overlay dialog clamped to terminal dimensions.
 func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 	if !modal.Active {
 		return ""
@@ -36,14 +36,14 @@ func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 	}
 
 	if modal.IsViewer {
-		boxWidth := min(84, max(40, screenWidth-6))
+		boxWidth := min(88, max(40, screenWidth-6))
 		title := lipgloss.NewStyle().
 			Bold(true).
 			Foreground(ColorPrimary).
 			Render("📋  " + modal.Title)
 
 		lines := strings.Split(modal.ViewText, "\n")
-		maxVisible := max(6, screenHeight-14)
+		maxVisible := max(6, screenHeight-10)
 		scroll := modal.ViewScroll
 		maxScroll := max(0, len(lines)-maxVisible)
 		if scroll > maxScroll {
@@ -60,7 +60,7 @@ func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 		if len(lines) > maxVisible {
 			scrollInfo = lipgloss.NewStyle().
 				Foreground(ColorMuted).
-				Render(fmt.Sprintf("Строки %d–%d из %d  │  ↑/↓ / j/k прокрутка", scroll+1, end, len(lines)))
+				Render(fmt.Sprintf("Строки %d–%d из %d  │  ↑/↓ / Space / PgUp / PgDn прокрутка", scroll+1, end, len(lines)))
 		}
 
 		closeBtn := lipgloss.NewStyle().
@@ -82,10 +82,10 @@ func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 		parts = append(parts, closeBtn)
 
 		dialog := ModalBoxStyle.Width(boxWidth).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
-		return lipgloss.PlaceHorizontal(screenWidth, lipgloss.Center, dialog)
+		return lipgloss.Place(screenWidth, screenHeight, lipgloss.Center, lipgloss.Center, dialog)
 	}
 
-	boxWidth := min(66, max(40, screenWidth-6))
+	boxWidth := min(68, max(40, screenWidth-6))
 	titleColor := ColorPrimary
 	if modal.IsDangerous {
 		titleColor = ColorDanger
@@ -112,7 +112,7 @@ func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 
 	var targetsList string
 	if len(modal.TargetNames) > 0 {
-		maxShow := 6
+		maxShow := 8
 		var shown []string
 		for i, name := range modal.TargetNames {
 			if i >= maxShow {
@@ -154,13 +154,16 @@ func RenderModal(modal ModalState, screenWidth, screenHeight int) string {
 		BorderForeground(titleColor).
 		Width(boxWidth).
 		Render(content)
-	return lipgloss.PlaceHorizontal(screenWidth, lipgloss.Center, dialog)
+	return lipgloss.Place(screenWidth, screenHeight, lipgloss.Center, lipgloss.Center, dialog)
 }
 
-// RenderProcessingModal renders an animated progress dialog during async operations.
-func RenderProcessingModal(spView, titleText, message string, screenWidth int) string {
+// RenderProcessingModal renders a centered overlay progress dialog during async operations.
+func RenderProcessingModal(spView, titleText, message string, screenWidth, screenHeight int) string {
 	if screenWidth < 44 {
 		screenWidth = 44
+	}
+	if screenHeight < 12 {
+		screenHeight = 12
 	}
 	boxWidth := min(72, max(40, screenWidth-6))
 
@@ -195,5 +198,5 @@ func RenderProcessingModal(spView, titleText, message string, screenWidth int) s
 			subtext,
 		))
 
-	return lipgloss.PlaceHorizontal(screenWidth, lipgloss.Center, box)
+	return lipgloss.Place(screenWidth, screenHeight, lipgloss.Center, lipgloss.Center, box)
 }

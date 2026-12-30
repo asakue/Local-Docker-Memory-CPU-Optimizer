@@ -188,3 +188,88 @@ func TestLoadAppConfigFromPath(t *testing.T) {
 		t.Errorf("expected error for malformed JSON config")
 	}
 }
+
+func TestMemoryTrackerLeakDetectionAndSparkline(t *testing.T) {
+	tracker := NewMemoryTracker()
+	base := time.Now().Add(-30 * time.Second)
+
+	// Simulate sustained memory leak: +10 MiB every 5 seconds (~120 MB/min)
+	for i := 0; i < 6; i++ {
+		tracker.Record("leaker", uint64(100+i*10)*1024*1024, base.Add(time.Duration(i*5)*time.Second))
+	}
+	cLeak := ContainerMetrics{ID: "leaker", Status: "running"}
+	tracker.AnalyzeLeak(&cLeak)
+	if !cLeak.IsMemoryLeak || cLeak.MemoryLeakMBPerMin < 100 {
+		t.Errorf("expected memory leak detected (~120 MB/m), got leak=%v rate=%f", cLeak.IsMemoryLeak, cLeak.MemoryLeakMBPerMin)
+	}
+	if len(cLeak.MemoryHistory) != 6 {
+		t.Errorf("expected 6 history samples, got %d", len(cLeak.MemoryHistory))
+	}
+
+	// Simulate stable / oscillating GC memory -> must NOT trigger leak
+	stableSamples := []uint64{100, 115, 102, 118, 101, 103}
+	for i, mb := range stableSamples {
+		tracker.Record("stable", mb*1024*1024, base.Add(time.Duration(i*5)*time.Second))
+	}
+	cStable := ContainerMetrics{ID: "stable", Status: "running"}
+	tracker.AnalyzeLeak(&cStable)
+	if cStable.IsMemoryLeak {
+		t.Errorf("expected stable container NOT to trigger memory leak, got rate=%f", cStable.MemoryLeakMBPerMin)
+	}
+
+	// Verify sparkline
+	sp := Sparkline([]uint64{10, 20, 30, 40, 50}, 5)
+	if len([]rune(sp)) != 5 {
+		t.Errorf("expected 5-bar sparkline, got %q", sp)
+	}
+}
+
+func TestAnalyzeIdleWithNetDelta(t *testing.T) {
+	now := time.Now()
+	cfg := DefaultIdleConfig()
+
+	// Container received startup traffic hours ago (NetRxBytes > 0), currently 0.05% CPU and 0 new traffic -> IDLE!
+	cIdle := ContainerMetrics{
+		Status:      "running",
+		StartedAt:   now.Add(-4 * time.Hour),
+		CPUPercent:  0.05,
+		NetRxBytes:  50000,
+		NetRxDelta:  0,
+		HasNetDelta: true,
+	}
+	AnalyzeIdle(&cIdle, cfg, now)
+	if !cIdle.IsIdle {
+		t.Errorf("expected container with low CPU and 0 NetRxDelta to be marked Idle")
+	}
+
+	// Same container but receiving active traffic -> NOT idle
+	cActive := cIdle
+	cActive.NetRxDelta = 1024
+	AnalyzeIdle(&cActive, cfg, now)
+	if cActive.IsIdle {
+		t.Errorf("expected container with active NetRxDelta to NOT be marked Idle")
+	}
+}
+
+func TestEffectiveMemoryPoolAndAddIgnoredContainer(t *testing.T) {
+	pool, isVM := EffectiveMemoryPool(32<<30, 8<<30)
+	if pool != 8<<30 || !isVM {
+		t.Errorf("expected VM pool 8GB (isVM=true), got pool=%d isVM=%v", pool, isVM)
+	}
+	pool2, isVM2 := EffectiveMemoryPool(16<<30, 16<<30)
+	if pool2 != 16<<30 || isVM2 {
+		t.Errorf("expected host pool 16GB (isVM=false), got pool=%d isVM=%v", pool2, isVM2)
+	}
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, ".dockertrim.json")
+	cfg, savedPath, err := AddIgnoredContainer(cfgPath, "my-redis")
+	if err != nil || savedPath != cfgPath || len(cfg.IgnoredContainers) != 1 {
+		t.Fatalf("AddIgnoredContainer failed: cfg=%+v path=%s err=%v", cfg, savedPath, err)
+	}
+	// Adding again should be idempotent
+	cfg2, _, err := AddIgnoredContainer(cfgPath, "MY-REDIS")
+	if err != nil || len(cfg2.IgnoredContainers) != 1 {
+		t.Errorf("expected idempotent ignore add, got %+v err=%v", cfg2.IgnoredContainers, err)
+	}
+}

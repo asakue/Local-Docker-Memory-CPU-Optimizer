@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -48,13 +49,11 @@ func LoadAppConfigFromPath(path string) (AppConfig, error) {
 // LoadAppConfigWithSource attempts to load .dockertrim.json from current directory or user home,
 // returning the parsed config, the resolved source path (empty if defaults were used), and any parse error.
 func LoadAppConfigWithSource() (AppConfig, string, error) {
-	// 1. Check current directory
 	if _, err := os.Stat(".dockertrim.json"); err == nil {
 		cfg, parseErr := LoadAppConfigFromPath(".dockertrim.json")
 		return cfg, ".dockertrim.json", parseErr
 	}
 
-	// 2. Check user home directory
 	if home, err := os.UserHomeDir(); err == nil {
 		homePath := filepath.Join(home, ".dockertrim.json")
 		if _, err := os.Stat(homePath); err == nil {
@@ -64,6 +63,66 @@ func LoadAppConfigWithSource() (AppConfig, string, error) {
 	}
 
 	return DefaultAppConfig(), "", nil
+}
+
+// DefaultSaveConfigPath returns the preferred path to persist .dockertrim.json
+// (existing source path if set, otherwise ~/.dockertrim.json).
+func DefaultSaveConfigPath(existingPath string) string {
+	if existingPath != "" {
+		return existingPath
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".dockertrim.json")
+	}
+	return ".dockertrim.json"
+}
+
+// SaveAppConfig writes cfg as formatted JSON to path atomically via a temp file.
+func SaveAppConfig(cfg AppConfig, path string) error {
+	if path == "" {
+		path = DefaultSaveConfigPath("")
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// AddIgnoredContainer appends containerName to IgnoredContainers if not already present
+// and saves the updated configuration to targetPath.
+func AddIgnoredContainer(targetPath, containerName string) (AppConfig, string, error) {
+	path := DefaultSaveConfigPath(targetPath)
+	cfg, err := LoadAppConfigFromPath(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return cfg, path, err
+		}
+		cfg = DefaultAppConfig()
+	}
+
+	for _, existing := range cfg.IgnoredContainers {
+		if strings.EqualFold(existing, containerName) {
+			return cfg, path, nil
+		}
+	}
+	cfg.IgnoredContainers = append(cfg.IgnoredContainers, containerName)
+	if err := SaveAppConfig(cfg, path); err != nil {
+		return cfg, path, err
+	}
+	return cfg, path, nil
 }
 
 // ToIdleConfig converts AppConfig into IdleConfig.

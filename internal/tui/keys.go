@@ -4,27 +4,33 @@ import "github.com/charmbracelet/bubbles/key"
 
 // KeyMap defines keyboard shortcuts for the TUI.
 type KeyMap struct {
-	Up        key.Binding
-	Down      key.Binding
-	Tab       key.Binding
-	Tab1      key.Binding
-	Tab2      key.Binding
-	Select    key.Binding
-	SelectAll key.Binding
-	Stop      key.Binding
-	Pause     key.Binding
-	Restart   key.Binding
-	Remove    key.Binding
-	CleanDisk key.Binding
-	Logs      key.Binding
-	Inspect   key.Binding
-	SortMem   key.Binding
-	SortCPU   key.Binding
-	SortName  key.Binding
-	Confirm   key.Binding
-	Cancel    key.Binding
-	Refresh   key.Binding
-	Quit      key.Binding
+	Up          key.Binding
+	Down        key.Binding
+	Tab         key.Binding
+	Tab1        key.Binding
+	Tab2        key.Binding
+	Select      key.Binding
+	SelectAll   key.Binding
+	SelectIdle  key.Binding
+	Search      key.Binding
+	CycleFilter key.Binding
+	Start       key.Binding
+	Stop        key.Binding
+	StopProject key.Binding
+	Pause       key.Binding
+	Restart     key.Binding
+	Remove      key.Binding
+	Ignore      key.Binding
+	CleanDisk   key.Binding
+	Logs        key.Binding
+	Inspect     key.Binding
+	SortMem     key.Binding
+	SortCPU     key.Binding
+	SortName    key.Binding
+	Confirm     key.Binding
+	Cancel      key.Binding
+	Refresh     key.Binding
+	Quit        key.Binding
 }
 
 // DefaultKeyMap sets up default keybindings.
@@ -58,9 +64,29 @@ func DefaultKeyMap() KeyMap {
 			key.WithKeys("a"),
 			key.WithHelp("a", "выбрать все"),
 		),
+		SelectIdle: key.NewBinding(
+			key.WithKeys("I"),
+			key.WithHelp("I", "выбрать все Idle"),
+		),
+		Search: key.NewBinding(
+			key.WithKeys("/"),
+			key.WithHelp("/", "поиск"),
+		),
+		CycleFilter: key.NewBinding(
+			key.WithKeys("f"),
+			key.WithHelp("f", "фильтр"),
+		),
+		Start: key.NewBinding(
+			key.WithKeys("S"),
+			key.WithHelp("S", "запустить"),
+		),
 		Stop: key.NewBinding(
 			key.WithKeys("s"),
 			key.WithHelp("s", "остановить"),
+		),
+		StopProject: key.NewBinding(
+			key.WithKeys("P"),
+			key.WithHelp("P", "стоп проекта"),
 		),
 		Pause: key.NewBinding(
 			key.WithKeys("p"),
@@ -73,6 +99,10 @@ func DefaultKeyMap() KeyMap {
 		Remove: key.NewBinding(
 			key.WithKeys("x"),
 			key.WithHelp("x", "удалить"),
+		),
+		Ignore: key.NewBinding(
+			key.WithKeys("g"),
+			key.WithHelp("g", "игнорировать Idle"),
 		),
 		CleanDisk: key.NewBinding(
 			key.WithKeys("c"),

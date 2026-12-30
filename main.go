@@ -43,81 +43,116 @@ func dockerHintForOS() string {
 }
 
 func main() {
-	os.Exit(run())
+	os.Exit(runArgs(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run() int {
-	summaryFlag := flag.Bool("summary", false, "Вывести краткий текстовый отчет анализа без запуска TUI")
-	flag.BoolVar(summaryFlag, "s", false, "Вывести краткий текстовый отчет (сокращение для --summary)")
+func runArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockertrim", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 
-	jsonFlag := flag.Bool("json", false, "Вывести отчет анализа в формате JSON")
-	flag.BoolVar(jsonFlag, "j", false, "Вывести отчет в JSON (сокращение для --json)")
+	summaryFlag := fs.Bool("summary", false, "Вывести краткий текстовый отчет анализа без запуска TUI")
+	fs.BoolVar(summaryFlag, "s", false, "Вывести краткий текстовый отчет (сокращение для --summary)")
 
-	demoFlag := flag.Bool("demo", false, "Демонстрационный режим с тестовыми данными (без реального Docker)")
-	flag.BoolVar(demoFlag, "d", false, "Демо-режим (сокращение для --demo)")
+	jsonFlag := fs.Bool("json", false, "Вывести отчет анализа в формате JSON")
+	fs.BoolVar(jsonFlag, "j", false, "Вывести отчет в JSON (сокращение для --json)")
 
-	versionFlag := flag.Bool("version", false, "Показать версию dockertrim и выйти")
-	flag.BoolVar(versionFlag, "v", false, "Показать версию (сокращение для --version)")
+	demoFlag := fs.Bool("demo", false, "Демонстрационный режим с тестовыми данными (без реального Docker)")
+	fs.BoolVar(demoFlag, "d", false, "Демо-режим (сокращение для --demo)")
 
-	idleHours := flag.Float64("idle-hours", 2.0, "Порог времени в часах для детекта простаивающих контейнеров")
-	idleCPU := flag.Float64("idle-cpu", 0.1, "Порог CPU% для детекта простаивающих контейнеров")
+	pruneSafeFlag := fs.Bool("prune-safe", false, "Неинтерактивно очистить только безопасные категории (Build Cache, Dangling Images, Stopped Containers)")
+	dryRunFlag := fs.Bool("dry-run", false, "Показать план очистки для --prune-safe без удаления данных")
+	noColorFlag := fs.Bool("no-color", false, "Отключить ANSI-цвета (также поддерживается переменная NO_COLOR)")
+	logFileFlag := fs.String("log-file", "", "Путь к файлу журнала (по умолчанию системная кэш-директория)")
+	configFlag := fs.String("config", "", "Путь к файлу конфигурации .dockertrim.json")
 
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "🐳 dockertrim %s — CLI/TUI-утилита для ресурсной гигиены Docker\n\n", version)
-		fmt.Fprintf(os.Stderr, "Использование:\n")
-		fmt.Fprintf(os.Stderr, "  dockertrim [опции]\n\n")
-		fmt.Fprintf(os.Stderr, "Опции:\n")
-		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nКонфигурация:\n")
-		fmt.Fprintf(os.Stderr, "  Поддерживается файл .dockertrim.json в текущей или домашней директории\n")
-		fmt.Fprintf(os.Stderr, "  (idle_hours, idle_cpu, ignored_projects, ignored_containers).\n")
-		fmt.Fprintf(os.Stderr, "\nГорячие клавиши в TUI:\n")
-		fmt.Fprintf(os.Stderr, "  Tab / 1, 2      Переключение между вкладками 'Контейнеры' и 'Диск'\n")
-		fmt.Fprintf(os.Stderr, "  ↑ / ↓ / j / k   Навигация по списку и прокрутка просмотра\n")
-		fmt.Fprintf(os.Stderr, "  Space / v       Выбрать / снять выбор строки\n")
-		fmt.Fprintf(os.Stderr, "  a               Выбрать все / снять со всех\n")
-		fmt.Fprintf(os.Stderr, "  s / p / r / x   Stop / Pause / Restart / Remove для выбранных\n")
-		fmt.Fprintf(os.Stderr, "  l / i           Просмотр логов / инспекция контейнера\n")
-		fmt.Fprintf(os.Stderr, "  m / u / n       Сортировка по RAM, CPU или имени\n")
-		fmt.Fprintf(os.Stderr, "  Enter           Запустить очистку на вкладке Диска\n")
-		fmt.Fprintf(os.Stderr, "  R               Принудительно обновить данные\n")
-		fmt.Fprintf(os.Stderr, "  q / Ctrl+C      Выход\n")
+	versionFlag := fs.Bool("version", false, "Показать версию dockertrim и выйти")
+	fs.BoolVar(versionFlag, "v", false, "Показать версию (сокращение для --version)")
+
+	idleHours := fs.Float64("idle-hours", 2.0, "Порог времени в часах для детекта простаивающих контейнеров")
+	idleCPU := fs.Float64("idle-cpu", 0.1, "Порог CPU% для детекта простаивающих контейнеров")
+
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "🐳 dockertrim %s — CLI/TUI-утилита для ресурсной гигиены Docker\n\n", version)
+		fmt.Fprintf(stderr, "Использование:\n")
+		fmt.Fprintf(stderr, "  dockertrim [опции]\n\n")
+		fmt.Fprintf(stderr, "Опции:\n")
+		fs.PrintDefaults()
+		fmt.Fprintf(stderr, "\nКонфигурация:\n")
+		fmt.Fprintf(stderr, "  Поддерживается .dockertrim.json в текущей или домашней директории\n")
+		fmt.Fprintf(stderr, "  (idle_hours, idle_cpu, ignored_projects, ignored_containers).\n")
+		fmt.Fprintf(stderr, "\nГорячие клавиши в TUI:\n")
+		fmt.Fprintf(stderr, "  Tab / 1, 2      Переключение между вкладками 'Контейнеры' и 'Диск'\n")
+		fmt.Fprintf(stderr, "  ↑ / ↓ / j / k   Навигация по списку и прокрутка просмотра\n")
+		fmt.Fprintf(stderr, "  / / f           Живой поиск / фильтр (Все, Активные, Idle, OOM/Leak)\n")
+		fmt.Fprintf(stderr, "  Space / v / a   Выбрать строку / выбрать все\n")
+		fmt.Fprintf(stderr, "  I               Выбрать все простаивающие (IDLE) контейнеры\n")
+		fmt.Fprintf(stderr, "  S / s / P       Start / Stop / Stop всего Compose-проекта\n")
+		fmt.Fprintf(stderr, "  p / r / x       Pause / Restart / Remove для выбранных\n")
+		fmt.Fprintf(stderr, "  g               Добавить контейнер в игнор (.dockertrim.json)\n")
+		fmt.Fprintf(stderr, "  l / i           Просмотр логов / инспекция контейнера\n")
+		fmt.Fprintf(stderr, "  m / u / n       Сортировка по RAM, CPU или имени\n")
+		fmt.Fprintf(stderr, "  Enter           Запустить очистку на вкладке Диска\n")
+		fmt.Fprintf(stderr, "  R               Принудительно обновить данные\n")
+		fmt.Fprintf(stderr, "  q / Ctrl+C      Выход\n")
 	}
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cli.ConfigureColor(*noColorFlag)
 
 	if *versionFlag {
-		fmt.Printf("dockertrim %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "dockertrim %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	}
 
-	_ = logger.Init("dockertrim.log")
+	_ = logger.Init(*logFileFlag)
 	defer logger.Close()
-	logger.Info("Starting dockertrim %s (summary=%v, json=%v, demo=%v)", version, *summaryFlag, *jsonFlag, *demoFlag)
+	logger.Info("Starting dockertrim %s (summary=%v, json=%v, demo=%v, prune-safe=%v, dry-run=%v)",
+		version, *summaryFlag, *jsonFlag, *demoFlag, *pruneSafeFlag, *dryRunFlag)
 
-	// Load .dockertrim.json config and allow explicit CLI flags to override it
-	appCfg, cfgPath, cfgErr := analyzer.LoadAppConfigWithSource()
-	if cfgErr != nil {
-		logger.Warn("Failed to parse config %s: %v (using defaults)", cfgPath, cfgErr)
-	} else if cfgPath != "" {
-		logger.Info("Loaded configuration from %s", cfgPath)
+	// Load configuration from explicit --config or default discovery
+	var (
+		appCfg  analyzer.AppConfig
+		cfgPath string
+		cfgErr  error
+	)
+	if *configFlag != "" {
+		cfgPath = *configFlag
+		appCfg, cfgErr = analyzer.LoadAppConfigFromPath(*configFlag)
+		if cfgErr != nil {
+			fmt.Fprintf(stderr, "❌ Ошибка чтения конфигурации %s: %v\n", *configFlag, cfgErr)
+			return 2
+		}
+		logger.Info("Loaded explicit configuration from %s", cfgPath)
+	} else {
+		appCfg, cfgPath, cfgErr = analyzer.LoadAppConfigWithSource()
+		if cfgErr != nil {
+			logger.Warn("Failed to parse config %s: %v (using defaults)", cfgPath, cfgErr)
+		} else if cfgPath != "" {
+			logger.Info("Loaded configuration from %s", cfgPath)
+		}
 	}
 
 	visitedFlags := make(map[string]bool)
-	flag.Visit(func(f *flag.Flag) {
+	fs.Visit(func(f *flag.Flag) {
 		visitedFlags[f.Name] = true
 	})
 
 	if visitedFlags["idle-hours"] {
 		if *idleHours <= 0 {
-			fmt.Fprintf(os.Stderr, "❌ Некорректное значение --idle-hours=%.2f: должно быть > 0\n", *idleHours)
+			fmt.Fprintf(stderr, "❌ Некорректное значение --idle-hours=%.2f: должно быть > 0\n", *idleHours)
 			return 2
 		}
 		appCfg.IdleHours = *idleHours
 	}
 	if visitedFlags["idle-cpu"] {
 		if *idleCPU < 0 {
-			fmt.Fprintf(os.Stderr, "❌ Некорректное значение --idle-cpu=%.2f: должно быть >= 0\n", *idleCPU)
+			fmt.Fprintf(stderr, "❌ Некорректное значение --idle-cpu=%.2f: должно быть >= 0\n", *idleCPU)
 			return 2
 		}
 		appCfg.IdleCPU = *idleCPU
@@ -128,8 +163,10 @@ func run() int {
 
 	// Demo mode without Docker
 	if *demoFlag {
-		return runDemoMode(idleCfg, oomCfg, *summaryFlag, *jsonFlag)
+		return runDemoMode(idleCfg, oomCfg, cfgPath, *summaryFlag, *jsonFlag, *pruneSafeFlag || *dryRunFlag, *dryRunFlag, stdout, stderr)
 	}
+
+	nonInteractive := *summaryFlag || *jsonFlag || *pruneSafeFlag || *dryRunFlag
 
 	// Initialize Docker Service
 	svc, dockerErr := docker.NewDockerService()
@@ -144,32 +181,36 @@ func run() int {
 	}
 
 	if dockerErr != nil {
-		if *summaryFlag || *jsonFlag {
-			fmt.Fprintf(os.Stderr, "❌ Docker Daemon не доступен: %v\n", dockerErr)
-			fmt.Fprintf(os.Stderr, "💡 %s\n", dockerHintForOS())
+		if nonInteractive {
+			fmt.Fprintf(stderr, "❌ Docker Daemon не доступен: %v\n", dockerErr)
+			fmt.Fprintf(stderr, "💡 %s\n", dockerHintForOS())
 			return 1
 		}
 
-		// When in interactive mode and Docker is offline, offer Demo mode
-		fmt.Println("⚠️  Внимание: Docker Daemon в данный момент недоступен.")
-		fmt.Printf("   Ошибка: %v\n", dockerErr)
-		fmt.Printf("   💡 %s\n\n", dockerHintForOS())
-		fmt.Println("💡 Запустить dockertrim в ДЕМОНСТРАЦИОННОМ режиме с тестовыми контейнерами?")
-		fmt.Print("   Нажмите [Y] / [Enter] для Демо-режима или любую другую клавишу для выхода: ")
+		fmt.Fprintln(stdout, "⚠️  Внимание: Docker Daemon в данный момент недоступен.")
+		fmt.Fprintf(stdout, "   Ошибка: %v\n", dockerErr)
+		fmt.Fprintf(stdout, "   💡 %s\n\n", dockerHintForOS())
+		fmt.Fprintln(stdout, "💡 Запустить dockertrim в ДЕМОНСТРАЦИОННОМ режиме с тестовыми контейнерами?")
+		fmt.Fprint(stdout, "   Нажмите [Y] / [Enter] для Демо-режима или любую другую клавишу для выхода: ")
 
-		reader := bufio.NewReader(os.Stdin)
+		reader := bufio.NewReader(stdin)
 		line, readErr := reader.ReadString('\n')
 		response := strings.ToLower(strings.TrimSpace(line))
 		if (readErr == nil || (errors.Is(readErr, io.EOF) && len(line) > 0)) &&
 			(response == "" || response == "y" || response == "yes" || response == "д" || response == "да") {
-			return runDemoMode(idleCfg, oomCfg, false, false)
+			return runDemoMode(idleCfg, oomCfg, cfgPath, false, false, false, false, stdout, stderr)
 		}
 		pauseIfWindowsInteractive()
 		return 1
 	}
 	defer svc.Close()
 
-	// One-shot CLI modes
+	// Non-interactive safe prune / dry-run mode
+	if *pruneSafeFlag || *dryRunFlag {
+		return runPruneSafeCLI(svc, *dryRunFlag, *jsonFlag, stdout, stderr)
+	}
+
+	// One-shot CLI summary/json modes
 	if *summaryFlag || *jsonFlag {
 		ctxCollect, cancelCollect := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancelCollect()
@@ -180,45 +221,49 @@ func run() int {
 			hostUsed = v.Used
 		}
 
+		daemonMem := svc.DaemonMemTotal()
+		effectiveRAM, _ := analyzer.EffectiveMemoryPool(hostTotal, daemonMem)
+
 		containers, err := svc.ListContainers(ctxCollect)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Ошибка получения списка контейнеров: %v\n", err)
+			fmt.Fprintf(stderr, "❌ Ошибка получения списка контейнеров: %v\n", err)
 			return 1
 		}
 
-		containers = svc.EnrichContainerMetrics(ctxCollect, containers, hostTotal)
+		containers = svc.EnrichContainerMetrics(ctxCollect, containers, effectiveRAM)
 		now := time.Now()
 		for i := range containers {
 			analyzer.AnalyzeIdle(&containers[i], idleCfg, now)
-			analyzer.AnalyzeMemory(&containers[i], hostTotal, oomCfg)
+			analyzer.AnalyzeMemory(&containers[i], effectiveRAM, oomCfg)
 		}
 
 		disk, err := svc.AuditDiskSpace(ctxCollect)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Ошибка аудита диска Docker: %v\n", err)
+			fmt.Fprintf(stderr, "❌ Ошибка аудита диска Docker: %v\n", err)
 			return 1
 		}
 
 		report := analyzer.BuildSystemReport(containers, disk, hostTotal, hostUsed, idleCfg, oomCfg)
+		report.DockerVMRAM = daemonMem
 
 		if *jsonFlag {
-			if err := cli.PrintJSON(report); err != nil {
-				fmt.Fprintf(os.Stderr, "❌ Ошибка сериализации JSON: %v\n", err)
+			if err := cli.WriteJSON(stdout, report); err != nil {
+				fmt.Fprintf(stderr, "❌ Ошибка сериализации JSON: %v\n", err)
 				return 1
 			}
 			return 0
 		}
 
-		cli.PrintSummary(report)
+		cli.WriteSummary(stdout, report)
 		return 0
 	}
 
 	// Interactive TUI Mode
-	model := tui.NewModel(svc, idleCfg, oomCfg, false)
+	model := tui.NewModelWithConfig(svc, idleCfg, oomCfg, cfgPath, false)
 	p := tea.NewProgram(model, tea.WithAltScreen())
 
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Ошибка работы TUI: %v\n", err)
+		fmt.Fprintf(stderr, "❌ Ошибка работы TUI: %v\n", err)
 		pauseIfWindowsInteractive()
 		return 1
 	}
@@ -226,7 +271,82 @@ func run() int {
 	return 0
 }
 
-func runDemoMode(idleCfg analyzer.IdleConfig, oomCfg analyzer.OOMConfig, summary, jsonOutput bool) int {
+type cliPruneOutput struct {
+	DryRun              bool                 `json:"dry_run"`
+	TotalReclaimedBytes uint64               `json:"total_reclaimed_bytes"`
+	Reports             []docker.PruneReport `json:"reports"`
+}
+
+func runPruneSafeCLI(svc *docker.DockerService, dryRun, jsonOutput bool, stdout, stderr io.Writer) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	if dryRun {
+		disk, err := svc.AuditDiskSpace(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "❌ Ошибка аудита диска Docker: %v\n", err)
+			return 1
+		}
+		var reports []docker.PruneReport
+		var total uint64
+		for _, it := range disk.Items {
+			if it.Risk == analyzer.RiskSafe {
+				size := uint64(0)
+				if it.Size > 0 {
+					size = uint64(it.Size)
+				}
+				total += size
+				reports = append(reports, docker.PruneReport{
+					Category:       it.Category,
+					SpaceReclaimed: size,
+				})
+			}
+		}
+		return printPruneCLIOutput(cliPruneOutput{DryRun: true, TotalReclaimedBytes: total, Reports: reports}, jsonOutput, stdout, stderr)
+	}
+
+	reports, total := svc.PruneSafe(ctx)
+	return printPruneCLIOutput(cliPruneOutput{DryRun: false, TotalReclaimedBytes: total, Reports: reports}, jsonOutput, stdout, stderr)
+}
+
+func printPruneCLIOutput(out cliPruneOutput, jsonOutput bool, stdout, stderr io.Writer) int {
+	if jsonOutput {
+		if err := cli.WriteJSON(stdout, out); err != nil {
+			fmt.Fprintf(stderr, "❌ Ошибка сериализации JSON: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if out.DryRun {
+		fmt.Fprintln(stdout, "🧪 [DRY-RUN] План безопасной очистки (тома и именованные образы НЕ затрагиваются):")
+	} else {
+		fmt.Fprintln(stdout, "🧹 Безопасная очистка Docker (SAFE категории):")
+	}
+	errCount := 0
+	for _, r := range out.Reports {
+		if r.Error != nil || r.ErrorText != "" {
+			errCount++
+			fmt.Fprintf(stdout, "  ❌ %s Ошибка: %s\n", cli.PadRight(r.Category, 22), r.ErrorText)
+		} else if out.DryRun {
+			fmt.Fprintf(stdout, "  • %s к освобождению: %s\n", cli.PadRight(r.Category, 22), cli.FormatBytes(r.SpaceReclaimed))
+		} else {
+			fmt.Fprintf(stdout, "  ✅ %s освобождено: %s (удалено объектов: %d)\n",
+				cli.PadRight(r.Category, 22), cli.FormatBytes(r.SpaceReclaimed), r.ItemsDeleted)
+		}
+	}
+	if out.DryRun {
+		fmt.Fprintf(stdout, "\nИтого можно безопасно освободить: %s\n", cli.FormatBytes(out.TotalReclaimedBytes))
+		return 0
+	}
+	fmt.Fprintf(stdout, "\n🎉 Всего освобождено: %s (журнал: %s)\n", cli.FormatBytes(out.TotalReclaimedBytes), logger.GetLogPath())
+	if errCount > 0 && out.TotalReclaimedBytes == 0 {
+		return 1
+	}
+	return 0
+}
+
+func runDemoMode(idleCfg analyzer.IdleConfig, oomCfg analyzer.OOMConfig, cfgPath string, summary, jsonOutput, pruneSafe, dryRun bool, stdout, stderr io.Writer) int {
 	var hostTotal, hostUsed uint64
 	if v, err := mem.VirtualMemory(); err == nil {
 		hostTotal = v.Total
@@ -239,23 +359,42 @@ func runDemoMode(idleCfg analyzer.IdleConfig, oomCfg analyzer.OOMConfig, summary
 	containers, disk := docker.GenerateMockData(idleCfg, oomCfg, hostTotal)
 	report := analyzer.BuildSystemReport(containers, disk, hostTotal, hostUsed, idleCfg, oomCfg)
 
+	if pruneSafe {
+		var reports []docker.PruneReport
+		var total uint64
+		for _, it := range disk.Items {
+			if it.Risk == analyzer.RiskSafe {
+				size := uint64(0)
+				if it.Size > 0 {
+					size = uint64(it.Size)
+				}
+				total += size
+				reports = append(reports, docker.PruneReport{
+					Category:       it.Category,
+					SpaceReclaimed: size,
+				})
+			}
+		}
+		return printPruneCLIOutput(cliPruneOutput{DryRun: dryRun, TotalReclaimedBytes: total, Reports: reports}, jsonOutput, stdout, stderr)
+	}
+
 	if jsonOutput {
-		if err := cli.PrintJSON(report); err != nil {
-			fmt.Fprintf(os.Stderr, "❌ Ошибка JSON: %v\n", err)
+		if err := cli.WriteJSON(stdout, report); err != nil {
+			fmt.Fprintf(stderr, "❌ Ошибка JSON: %v\n", err)
 			return 1
 		}
 		return 0
 	}
 
 	if summary {
-		cli.PrintSummary(report)
+		cli.WriteSummary(stdout, report)
 		return 0
 	}
 
-	model := tui.NewModel(nil, idleCfg, oomCfg, true)
+	model := tui.NewModelWithConfig(nil, idleCfg, oomCfg, cfgPath, true)
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "❌ Ошибка TUI: %v\n", err)
+		fmt.Fprintf(stderr, "❌ Ошибка TUI: %v\n", err)
 		pauseIfWindowsInteractive()
 		return 1
 	}

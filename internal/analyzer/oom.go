@@ -16,8 +16,18 @@ func DefaultOOMConfig() OOMConfig {
 	}
 }
 
-// AnalyzeMemory checks container memory consumption against container limits and host RAM.
-func AnalyzeMemory(c *ContainerMetrics, hostTotalRAM uint64, cfg OOMConfig) {
+// EffectiveMemoryPool returns the memory pool Docker containers actually contend for
+// (Docker VM RAM on Windows/macOS Docker Desktop when smaller than host RAM) and whether
+// Docker is constrained by a smaller VM pool.
+func EffectiveMemoryPool(hostTotalRAM, daemonMemTotal uint64) (pool uint64, isVM bool) {
+	if daemonMemTotal > 0 && (hostTotalRAM == 0 || daemonMemTotal < hostTotalRAM*95/100) {
+		return daemonMemTotal, hostTotalRAM > 0
+	}
+	return hostTotalRAM, false
+}
+
+// AnalyzeMemory checks container memory consumption against container limits and effective host/VM RAM.
+func AnalyzeMemory(c *ContainerMetrics, effectiveRAM uint64, cfg OOMConfig) {
 	c.IsOOMWarning = false
 	c.IsOOMCritical = false
 	c.IsHostRAMAlert = false
@@ -27,8 +37,7 @@ func AnalyzeMemory(c *ContainerMetrics, hostTotalRAM uint64, cfg OOMConfig) {
 		return
 	}
 
-	// In Docker, if no limit is specified, MemoryLimit is equal to host RAM or math.MaxInt64
-	hasExplicitLimit := c.HasCustomLimit && c.MemoryLimit > 0 && (hostTotalRAM == 0 || c.MemoryLimit < hostTotalRAM)
+	hasExplicitLimit := c.HasCustomLimit && c.MemoryLimit > 0 && (effectiveRAM == 0 || c.MemoryLimit < effectiveRAM)
 
 	if hasExplicitLimit {
 		c.MemoryPercent = (float64(c.MemoryUsage) / float64(c.MemoryLimit)) * 100.0
@@ -39,9 +48,8 @@ func AnalyzeMemory(c *ContainerMetrics, hostTotalRAM uint64, cfg OOMConfig) {
 			c.IsOOMWarning = true
 		}
 	} else {
-		// No custom limit set
-		if hostTotalRAM > 0 {
-			c.MemoryPercent = (float64(c.MemoryUsage) / float64(hostTotalRAM)) * 100.0
+		if effectiveRAM > 0 {
+			c.MemoryPercent = (float64(c.MemoryUsage) / float64(effectiveRAM)) * 100.0
 			if c.MemoryPercent >= cfg.HostRAMAlertPercent {
 				c.IsHostRAMAlert = true
 			}

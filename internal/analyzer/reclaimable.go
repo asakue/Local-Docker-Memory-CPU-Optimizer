@@ -70,6 +70,9 @@ func BuildSystemReport(containers []ContainerMetrics, disk DiskAuditSummary, hos
 		if c.IsOOMCritical || c.IsOOMWarning || c.IsHostRAMAlert {
 			report.OOMAlertCount++
 		}
+		if c.IsMemoryLeak {
+			report.LeakAlertCount++
+		}
 	}
 
 	return report

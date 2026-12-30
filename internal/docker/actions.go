@@ -35,8 +35,27 @@ var sensitiveEnvKeywords = []string{
 	"CERT",
 }
 
+// StartContainer starts a stopped container.
+func (s *DockerService) StartContainer(ctx context.Context, id string) error {
+	if s == nil || s.cli == nil {
+		return fmt.Errorf("docker client is nil")
+	}
+	logger.Info("Starting container: %s", id)
+	err := s.cli.ContainerStart(ctx, id, container.StartOptions{})
+	if err != nil {
+		logger.Error("Failed to start container %s: %v", id, err)
+		return err
+	}
+	s.InvalidateContainer(id)
+	logger.Info("Successfully started container: %s", id)
+	return nil
+}
+
 // StopContainer stops a container gracefully.
 func (s *DockerService) StopContainer(ctx context.Context, id string) error {
+	if s == nil || s.cli == nil {
+		return fmt.Errorf("docker client is nil")
+	}
 	logger.Info("Stopping container: %s", id)
 	err := s.cli.ContainerStop(ctx, id, container.StopOptions{})
 	if err != nil {
@@ -286,12 +305,37 @@ func isSensitiveEnvKey(key string) bool {
 	return false
 }
 
+// SafePruneCategories lists the Level-1 safe categories pruned by --prune-safe.
+var SafePruneCategories = []string{
+	"build_cache",
+	"dangling_images",
+	"stopped_containers",
+}
+
 // PruneReport reports bytes reclaimed from a prune operation.
 type PruneReport struct {
-	Category       string
-	SpaceReclaimed uint64
-	ItemsDeleted   int
-	Error          error
+	Category       string `json:"category"`
+	SpaceReclaimed uint64 `json:"space_reclaimed_bytes"`
+	ItemsDeleted   int    `json:"items_deleted"`
+	Error          error  `json:"-"`
+	ErrorText      string `json:"error,omitempty"`
+}
+
+// PruneSafe executes prune only for Level-1 SAFE categories (Build Cache, Dangling Images, Stopped Containers).
+func (s *DockerService) PruneSafe(ctx context.Context) ([]PruneReport, uint64) {
+	reports := make([]PruneReport, 0, len(SafePruneCategories))
+	var total uint64
+	for _, cat := range SafePruneCategories {
+		rep, err := s.PruneCategory(ctx, cat)
+		if err != nil {
+			rep.Error = err
+			rep.ErrorText = err.Error()
+		} else {
+			total += rep.SpaceReclaimed
+		}
+		reports = append(reports, rep)
+	}
+	return reports, total
 }
 
 // PruneCategory executes selective prune with multi-level fallback and robust error logging.

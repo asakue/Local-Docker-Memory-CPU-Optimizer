@@ -38,6 +38,7 @@ type fakeDockerClient struct {
 	inspectCalls      atomic.Int32
 	statsCalls        atomic.Int32
 	oneShotCalls      atomic.Int32
+	startedIDs        []string
 	pausedIDs         []string
 	unpausedIDs       []string
 }
@@ -75,6 +76,10 @@ func (f *fakeDockerClient) ContainerStatsOneShot(ctx context.Context, containerI
 		return container.StatsResponseReader{}, err
 	}
 	return container.StatsResponseReader{Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+func (f *fakeDockerClient) ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error {
+	f.startedIDs = append(f.startedIDs, containerID)
+	return nil
 }
 func (f *fakeDockerClient) ContainerStop(ctx context.Context, containerID string, options container.StopOptions) error {
 	return nil
@@ -409,5 +414,18 @@ func TestDockerServicePruneFallbacks(t *testing.T) {
 
 	if _, err := svc.PruneCategory(ctx, "does_not_exist"); err == nil {
 		t.Errorf("expected error for unknown prune category")
+	}
+
+	// StartContainer and PruneSafe
+	if err := svc.StartContainer(ctx, "stopped1"); err != nil {
+		t.Fatalf("StartContainer failed: %v", err)
+	}
+	if len(fake.startedIDs) != 1 || fake.startedIDs[0] != "stopped1" {
+		t.Errorf("expected ContainerStart called for stopped1, got %v", fake.startedIDs)
+	}
+
+	safeReports, safeTotal := svc.PruneSafe(ctx)
+	if len(safeReports) != 3 || safeTotal != 1024+2048+512 {
+		t.Errorf("unexpected PruneSafe result: reports=%d total=%d", len(safeReports), safeTotal)
 	}
 }

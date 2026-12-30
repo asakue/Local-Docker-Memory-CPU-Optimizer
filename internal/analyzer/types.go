@@ -11,7 +11,7 @@ const (
 	RiskDangerous RiskLevel = "DANGEROUS" // Unused volumes
 )
 
-// ContainerMetrics holds live resource consumption for a container.
+// ContainerMetrics holds live resource consumption and analytical insights for a container.
 type ContainerMetrics struct {
 	ID             string    `json:"id"`
 	Name           string    `json:"name"`
@@ -27,14 +27,20 @@ type ContainerMetrics struct {
 	HasCustomLimit bool      `json:"has_custom_limit"`
 	NetRxBytes     uint64    `json:"net_rx_bytes"`
 	NetTxBytes     uint64    `json:"net_tx_bytes"`
+	NetRxDelta     uint64    `json:"net_rx_delta_bytes,omitempty"`
+	NetTxDelta     uint64    `json:"net_tx_delta_bytes,omitempty"`
+	HasNetDelta    bool      `json:"has_net_delta,omitempty"`
 
 	// Analysis fields
-	IsIdle         bool          `json:"is_idle"`
-	IdleDuration   time.Duration `json:"idle_duration"`
-	MemoryPercent  float64       `json:"memory_percent"`    // % of container limit or % of host RAM
-	IsOOMWarning   bool          `json:"is_oom_warning"`    // >80% limit
-	IsOOMCritical  bool          `json:"is_oom_critical"`   // >90% limit
-	IsHostRAMAlert bool          `json:"is_host_ram_alert"` // >30% host RAM when no limit
+	IsIdle             bool          `json:"is_idle"`
+	IdleDuration       time.Duration `json:"idle_duration"`
+	MemoryPercent      float64       `json:"memory_percent"`    // % of container limit or % of effective host/VM RAM
+	IsOOMWarning       bool          `json:"is_oom_warning"`    // >=80% limit
+	IsOOMCritical      bool          `json:"is_oom_critical"`   // >=90% limit
+	IsHostRAMAlert     bool          `json:"is_host_ram_alert"` // >=30% effective RAM when no limit
+	MemoryHistory      []uint64      `json:"memory_history_bytes,omitempty"`
+	IsMemoryLeak       bool          `json:"is_memory_leak"`
+	MemoryLeakMBPerMin float64       `json:"memory_leak_mb_per_min,omitempty"`
 }
 
 // ReclaimableItem represents an item or category of disk space that can be reclaimed.
@@ -61,11 +67,13 @@ type DiskAuditSummary struct {
 type SystemReport struct {
 	HostTotalRAM     uint64             `json:"host_total_ram_bytes"`
 	HostUsedRAM      uint64             `json:"host_used_ram_bytes"`
+	DockerVMRAM      uint64             `json:"docker_vm_ram_bytes,omitempty"`
 	ContainersTotal  int                `json:"containers_total"`
 	ContainersActive int                `json:"containers_active"`
 	IdleContainers   int                `json:"idle_containers_count"`
 	IdleRAMWasted    uint64             `json:"idle_ram_wasted_bytes"`
 	OOMAlertCount    int                `json:"oom_alert_count"`
+	LeakAlertCount   int                `json:"leak_alert_count"`
 	Containers       []ContainerMetrics `json:"containers"`
 	Disk             DiskAuditSummary   `json:"disk"`
 }

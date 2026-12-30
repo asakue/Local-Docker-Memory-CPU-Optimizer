@@ -240,6 +240,11 @@ func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers [
 			delete(s.cpuCache, id)
 		}
 	}
+	for id := range s.netCache {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.netCache, id)
+		}
+	}
 	s.mu.Unlock()
 
 	sem := make(chan struct{}, maxStatsWorkers)
@@ -273,12 +278,32 @@ func (s *DockerService) EnrichContainerMetrics(ctx context.Context, containers [
 			if status == "paused" {
 				cpu = 0
 			}
+
+			// Compute per-tick network I/O deltas for accurate idle detection
+			var rxDelta, txDelta uint64
+			hasNetDelta := false
+			s.mu.Lock()
+			if prevNet, ok := s.netCache[id]; ok {
+				hasNetDelta = true
+				if rx >= prevNet.rxBytes {
+					rxDelta = rx - prevNet.rxBytes
+				}
+				if tx >= prevNet.txBytes {
+					txDelta = tx - prevNet.txBytes
+				}
+			}
+			s.netCache[id] = netSample{rxBytes: rx, txBytes: tx}
+			s.mu.Unlock()
+
 			containers[idx].CPUPercent = cpu
 			containers[idx].MemoryUsage = mem
 			containers[idx].MemoryLimit = limit
 			containers[idx].HasCustomLimit = customLimit
 			containers[idx].NetRxBytes = rx
 			containers[idx].NetTxBytes = tx
+			containers[idx].NetRxDelta = rxDelta
+			containers[idx].NetTxDelta = txDelta
+			containers[idx].HasNetDelta = hasNetDelta
 			if !startedAt.IsZero() {
 				containers[idx].StartedAt = startedAt
 			}

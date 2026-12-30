@@ -17,7 +17,16 @@ var (
 	initFailed bool
 )
 
-// Init initializes the logger file (defaulting to dockertrim.log in current dir,
+// DefaultLogPath returns the OS cache directory path for dockertrim.log
+// so running dockertrim never pollutes the user's current working directory.
+func DefaultLogPath() string {
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		return filepath.Join(cacheDir, "dockertrim", "dockertrim.log")
+	}
+	return filepath.Join(os.TempDir(), "dockertrim.log")
+}
+
+// Init initializes the logger file (defaulting to DefaultLogPath(),
 // falling back to the OS temp directory if the target path is not writable).
 func Init(customPath string) error {
 	logMutex.Lock()
@@ -34,12 +43,11 @@ func initLocked(customPath string) error {
 	initFailed = false
 
 	if customPath == "" {
-		customPath = "dockertrim.log"
+		customPath = DefaultLogPath()
 	}
 
 	f, resolvedPath, err := openLogFile(customPath)
 	if err != nil {
-		// Fallback to temp directory if current directory is read-only
 		fallback := filepath.Join(os.TempDir(), "dockertrim.log")
 		if fallback != customPath {
 			f, resolvedPath, err = openLogFile(fallback)
@@ -58,6 +66,12 @@ func initLocked(customPath string) error {
 }
 
 func openLogFile(path string) (*os.File, string, error) {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, "", err
+		}
+	}
+
 	// Rotate log file if > 5MB to avoid disk bloat
 	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogSizeBytes {
 		_ = os.Rename(path, path+".old")
@@ -115,7 +129,7 @@ func GetLogPath() string {
 	logMutex.Unlock()
 
 	if path == "" {
-		path = "dockertrim.log"
+		path = DefaultLogPath()
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {

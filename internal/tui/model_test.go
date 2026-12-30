@@ -186,7 +186,7 @@ func TestRenderSafetyViewsAndModals(t *testing.T) {
 		t.Errorf("unexpected RenderDiskView output: %s", diskView)
 	}
 
-	procView := RenderProcessingModal("⠋", "Заголовок", "Идет работа...", 80)
+	procView := RenderProcessingModal("⠋", "Заголовок", "Идет работа...", 80, 24)
 	if !strings.Contains(procView, "Заголовок") || !strings.Contains(procView, "Идет работа...") {
 		t.Errorf("unexpected RenderProcessingModal output: %s", procView)
 	}
@@ -213,5 +213,82 @@ func TestRenderSafetyViewsAndModals(t *testing.T) {
 	tabs := RenderTabs(TabContainers, 5, 1024*1024*1024)
 	if !strings.Contains(tabs, "1.0 GB") {
 		t.Errorf("expected RenderTabs to display safe reclaimable size, got: %s", tabs)
+	}
+}
+
+func TestSearchFilterSelectIdleStartProjectAndIgnore(t *testing.T) {
+	m := NewModel(nil, analyzer.DefaultIdleConfig(), analyzer.DefaultOOMConfig(), true)
+	msg := m.loadDataCmd(true)()
+	next, _ := m.Update(msg)
+	m = next.(Model)
+
+	// Select all Idle via 'I'
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'I'}})
+	m = next.(Model)
+	if len(m.selectedContainers) != 2 {
+		t.Fatalf("expected 2 idle containers selected by 'I', got %d", len(m.selectedContainers))
+	}
+
+	// Cycle filter via 'f': All -> Running -> Idle
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = next.(Model)
+	if m.filterMode != FilterRunning {
+		t.Errorf("expected FilterRunning, got %v", m.filterMode)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = next.(Model)
+	if m.filterMode != FilterIdle || len(m.filteredContainers()) != 2 {
+		t.Errorf("expected FilterIdle with 2 containers, got mode=%v count=%d", m.filterMode, len(m.filteredContainers()))
+	}
+
+	// Esc resets filter
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	if m.filterMode != FilterAll {
+		t.Errorf("expected FilterAll after Esc, got %v", m.filterMode)
+	}
+
+	// Live search '/'
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("redis")})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	if m.searchActive || m.searchQuery != "redis" || len(m.filteredContainers()) != 1 {
+		t.Fatalf("expected 1 container matching 'redis', got active=%v query=%q count=%d", m.searchActive, m.searchQuery, len(m.filteredContainers()))
+	}
+
+	// Ignore focused container 'g' -> no longer idle!
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	m = next.(Model)
+	if m.filteredContainers()[0].IsIdle {
+		t.Errorf("expected ignored container to no longer be marked Idle")
+	}
+
+	// Stop Compose project 'P' opens modal for project containers
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	m = next.(Model)
+	if !m.modal.Active || m.modal.ActionType != "stop" || len(m.modal.TargetIDs) < 2 {
+		t.Errorf("expected Compose project stop modal, got %+v", m.modal)
+	}
+
+	// Full-screen overlay View() shows modal directly without table pushing it off-screen
+	view := m.View()
+	if !strings.Contains(view, "Остановить весь проект") {
+		t.Errorf("expected modal overlay in View(), got: %s", view)
+	}
+
+	// Demo 'start' mutation wakes up exited container
+	m.modal.Active = false
+	m.applyDemoMutation("start", []string{"f6a1b2c3d4e5"})
+	foundRunning := false
+	for _, c := range m.containers {
+		if c.ID == "f6a1b2c3d4e5" && c.Status == "running" {
+			foundRunning = true
+		}
+	}
+	if !foundRunning {
+		t.Errorf("expected exited demo container to become running after start mutation")
 	}
 }

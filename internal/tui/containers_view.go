@@ -10,7 +10,17 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// RenderContainersView renders the Containers tab with display-width-accurate column alignment and viewport scrolling.
+// ContainersViewOptions carries filter/search/VM context for rendering the containers tab.
+type ContainersViewOptions struct {
+	DockerVMRAM  uint64
+	TotalCount   int
+	FilterMode   FilterMode
+	SearchQuery  string
+	SearchActive bool
+}
+
+// RenderContainersView renders the Containers tab with display-width-accurate column alignment,
+// sparklines, leak badges, Docker VM RAM info, search/filter bar, and viewport scrolling.
 func RenderContainersView(
 	containers []analyzer.ContainerMetrics,
 	selectedMap map[string]bool,
@@ -20,9 +30,14 @@ func RenderContainersView(
 	sortBy string,
 	width int,
 	height int,
+	opts ...ContainersViewOptions,
 ) string {
-	if len(containers) == 0 {
-		return lipgloss.NewStyle().Padding(2, 4).Render("Контейнеры не найдены или Docker Daemon не отвечает.\nНажмите 'R' для повторной попытки.")
+	var opt ContainersViewOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.TotalCount == 0 {
+		opt.TotalCount = len(containers)
 	}
 
 	panelWidth := max(60, width-2)
@@ -32,6 +47,7 @@ func RenderContainersView(
 	idleCount := 0
 	var idleRAMWasted uint64
 	oomCount := 0
+	leakCount := 0
 
 	for _, c := range containers {
 		if c.Status == "running" {
@@ -44,25 +60,71 @@ func RenderContainersView(
 		if c.IsOOMCritical || c.IsOOMWarning || c.IsHostRAMAlert {
 			oomCount++
 		}
+		if c.IsMemoryLeak {
+			leakCount++
+		}
 	}
 
-	statsText := fmt.Sprintf("Активных: %d/%d  │  Хост RAM: %s / %s  │  Сортировка: %s",
+	vmText := ""
+	if opt.DockerVMRAM > 0 && opt.DockerVMRAM < hostTotalRAM {
+		vmText = fmt.Sprintf("  │  Docker VM: %s", cli.FormatBytes(opt.DockerVMRAM))
+	}
+
+	statsText := fmt.Sprintf("Активных: %d/%d  │  Хост RAM: %s / %s%s  │  Сорт: %s",
 		activeCount, len(containers),
 		cli.FormatBytes(hostUsedRAM), cli.FormatBytes(hostTotalRAM),
+		vmText,
 		sortBy,
 	)
 
-	var idleBadge string
+	var badges []string
 	if idleCount > 0 {
-		idleBadge = "  " + BadgeIdle.Render(fmt.Sprintf("%d IDLE (удерживают %s RAM)", idleCount, cli.FormatBytes(idleRAMWasted)))
+		badges = append(badges, BadgeIdle.Render(fmt.Sprintf("%d IDLE (%s)", idleCount, cli.FormatBytes(idleRAMWasted))))
 	}
-
-	var oomBadge string
 	if oomCount > 0 {
-		oomBadge = "  " + BadgeOOM.Render(fmt.Sprintf("%d OOM ALERTS", oomCount))
+		badges = append(badges, BadgeOOM.Render(fmt.Sprintf("%d OOM", oomCount)))
+	}
+	if leakCount > 0 {
+		badges = append(badges, BadgeLeak.Render(fmt.Sprintf("%d LEAK", leakCount)))
 	}
 
-	topBar := HeaderStyle.Width(panelWidth).Render(statsText + idleBadge + oomBadge)
+	barContent := statsText
+	if len(badges) > 0 {
+		barContent += "  " + strings.Join(badges, " ")
+	}
+	topBar := HeaderStyle.Width(panelWidth).Render(barContent)
+
+	// 1b. Optional Filter / Search Bar
+	var filterBar string
+	if opt.SearchActive || opt.SearchQuery != "" || opt.FilterMode != FilterAll {
+		searchLabel := opt.SearchQuery
+		if opt.SearchActive {
+			searchLabel += "▌"
+		}
+		if searchLabel == "" {
+			searchLabel = "(введите имя/проект/образ, Enter — применить, Esc — сбросить)"
+		}
+		filterInfo := fmt.Sprintf("🔍 Поиск: %s  │  Фильтр [f]: %s  │  Показано: %d из %d",
+			searchLabel, opt.FilterMode.Label(), len(containers), opt.TotalCount)
+		filterBar = lipgloss.NewStyle().
+			Foreground(ColorPrimary).
+			Background(lipgloss.Color("#1E2030")).
+			Padding(0, 1).
+			Width(panelWidth).
+			Render(filterInfo)
+	}
+
+	if len(containers) == 0 {
+		emptyMsg := "Контейнеры не найдены или Docker Daemon не отвечает.\nНажмите 'R' для повторной попытки."
+		if opt.TotalCount > 0 {
+			emptyMsg = fmt.Sprintf("По текущему фильтру (%s / %q) контейнеры не найдены.\nНажмите 'f' для смены фильтра или Esc для сброса поиска.", opt.FilterMode.Label(), opt.SearchQuery)
+		}
+		body := lipgloss.NewStyle().Padding(2, 4).Render(emptyMsg)
+		if filterBar != "" {
+			return lipgloss.JoinVertical(lipgloss.Left, topBar, filterBar, body)
+		}
+		return lipgloss.JoinVertical(lipgloss.Left, topBar, body)
+	}
 
 	// 2. Table Header (display-width padded so Cyrillic headers align with data rows)
 	tblHeader := "   " + strings.Join([]string{
@@ -94,6 +156,7 @@ func RenderContainersView(
 	statusOtherStyle := lipgloss.NewStyle().Foreground(ColorMuted)
 	warnStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorWarning)
 	hostWarnStyle := lipgloss.NewStyle().Foreground(ColorWarning)
+	sparkStyle := lipgloss.NewStyle().Foreground(ColorPrimary)
 	projHeaderStyle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("#00E5FF")).
@@ -137,8 +200,14 @@ func RenderContainersView(
 		// Net I/O
 		netStr := fmt.Sprintf("↓%s ↑%s", cli.FormatBytes(c.NetRxBytes), cli.FormatBytes(c.NetTxBytes))
 
-		// Flags & Badges
+		// Flags, Sparkline & Badges
 		var flags []string
+		if sp := analyzer.Sparkline(c.MemoryHistory, 7); sp != "" {
+			flags = append(flags, sparkStyle.Render(sp))
+		}
+		if c.IsMemoryLeak {
+			flags = append(flags, BadgeLeak.Render(fmt.Sprintf("LEAK +%.1fM/m", c.MemoryLeakMBPerMin)))
+		}
 		if c.IsIdle {
 			flags = append(flags, BadgeIdle.Render("IDLE"))
 		}
@@ -147,7 +216,11 @@ func RenderContainersView(
 		} else if c.IsOOMWarning {
 			flags = append(flags, warnStyle.Render("[WARN >80%]"))
 		} else if c.IsHostRAMAlert {
-			flags = append(flags, hostWarnStyle.Render("[RAM >30%]"))
+			label := "[RAM >30%]"
+			if opt.DockerVMRAM > 0 && opt.DockerVMRAM < hostTotalRAM {
+				label = "[VM >30%]"
+			}
+			flags = append(flags, hostWarnStyle.Render(label))
 		}
 		flagsStr := strings.Join(flags, " ")
 
@@ -173,7 +246,11 @@ func RenderContainersView(
 	}
 
 	// 4. Viewport windowing so large container lists never overflow the terminal
-	maxRows := max(6, height-11)
+	reservedLines := 11
+	if filterBar != "" {
+		reservedLines++
+	}
+	maxRows := max(6, height-reservedLines)
 	startLine := 0
 	if len(allLines) > maxRows {
 		startLine = cursorLineIdx - maxRows/2
@@ -198,6 +275,9 @@ func RenderContainersView(
 	}
 
 	tableBody := strings.Join(visible, "\n")
+	if filterBar != "" {
+		return lipgloss.JoinVertical(lipgloss.Left, topBar, filterBar, tblHeaderStyled, tableBody)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left, topBar, tblHeaderStyled, tableBody)
 }
 

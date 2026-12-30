@@ -55,14 +55,26 @@ func AnalyzeIdle(c *ContainerMetrics, cfg IdleConfig, now time.Time) {
 		uptime = 0
 	}
 
-	// If container has been running longer than MinDuration, with CPU below threshold and no network reception
+	// When live network delta is available (TUI mode), evaluate real inactivity between ticks
+	// instead of relying solely on cumulative NetRxBytes (which stays >0 after startup DNS/ARP).
+	if c.HasNetDelta {
+		if uptime >= cfg.MinDuration && c.CPUPercent <= cfg.CPUThresholdPercent && c.NetRxDelta == 0 {
+			c.IsIdle = true
+			c.IdleDuration = uptime
+			return
+		}
+		c.IsIdle = false
+		c.IdleDuration = 0
+		return
+	}
+
+	// One-shot mode fallback: no net rx at all, or strictly 0% CPU after MinDuration
 	if uptime >= cfg.MinDuration && c.CPUPercent <= cfg.CPUThresholdPercent && c.NetRxBytes == 0 {
 		c.IsIdle = true
 		c.IdleDuration = uptime
 		return
 	}
 
-	// Also handle the case where container has zero CPU activity for long periods even if tiny startup net traffic was logged
 	if uptime >= cfg.MinDuration && c.CPUPercent == 0 {
 		c.IsIdle = true
 		c.IdleDuration = uptime
